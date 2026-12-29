@@ -84,6 +84,7 @@ from core                      import audio_devices
 from core.action_loader        import discover_actions
 from core.echo                 import EchoGuard
 from core.stop_word import StopWordListener
+from core import tls
 from core.viseme               import VisemeStream
 from core.wake_word            import (
     WakeWordDetector, is_ready as wake_is_ready, install_and_download as wake_install,
@@ -3085,6 +3086,7 @@ def _exit_process(code: int = 0) -> None:
 
 
 def main():
+    tls.install()      # python.org's Python on a Mac trusts no certificates by itself
     ui = JarvisUI("face.png")
     holder: dict = {}
 
