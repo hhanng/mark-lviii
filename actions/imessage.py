@@ -37,6 +37,21 @@ def _is_handle(text: str) -> bool:
     return "@" in text or sum(c.isdigit() for c in text) >= 7
 
 
+def _dial(handle: str) -> str:
+    """A number with its country code. Without one, Messages guesses, and it sent
+    a Dallas number to Vietnam (+84). US area codes never start with 0 or 1."""
+    digits = "".join(c for c in handle if c.isdigit())
+    if "@" in handle or handle.strip().startswith("+"):
+        return handle.strip()
+    if len(digits) == 10 and digits[0] in "23456789":
+        return "+1" + digits
+    if len(digits) == 11 and digits[0] == "1":
+        return "+" + digits
+    if len(digits) == 10 and digits[0] == "0":
+        return "+84" + digits[1:]
+    return handle.strip()
+
+
 def _find(contact: str) -> list[dict]:
     """One-on-one chats for a name; exact name matches win over partial ones."""
     chats = _rpc("imsg_list_chats", {"query": contact, "include_previews": False}).get("chats") or []
@@ -46,7 +61,9 @@ def _find(contact: str) -> list[dict]:
         if handle and not c.get("is_group"):
             people.setdefault(handle, {"handle": handle, "name": c.get("display_name") or handle,
                                        "chat_id": c.get("chat_id")})
-    found = list(people.values())
+    # The same ten digits under +1 and a wrongly guessed +84 are one person.
+    found = [p for h, p in people.items()
+             if not (h.startswith("+84") and len(h) == 13 and "+1" + h[3:] in people)]
     exact = [p for p in found if p["name"].casefold() == contact.casefold()]
     return exact or found
 
@@ -55,7 +72,10 @@ def _send(contact: str, text: str) -> str:
     if not contact or not text:
         return outcome.failed("imessage", "send needs both a contact and the text")
     if _is_handle(contact):
-        person = {"handle": contact, "name": contact, "chat_id": None}
+        number = _dial(contact)
+        if "@" not in number and not number.startswith("+"):
+            return outcome.ask("imessage", f"which country code does {contact} have?")
+        person = {"handle": number, "name": number, "chat_id": None}
     else:
         found = _find(contact)
         if not found:
@@ -71,7 +91,8 @@ def _send(contact: str, text: str) -> str:
         # The Hub may hold this open for its own 120 s dialog.
         res = _rpc("draft_request_send", {"draft_id": draft["id"]}, timeout=150)
         if res.get("sent"):
-            return outcome.done("imessage", to=person["name"])
+            return outcome.unverified("imessage", "handed to Messages; it shows there if delivery fails",
+                                      to=person["name"])
         return outcome.failed("imessage", str(res.get("message") or res.get("reason") or "the Hub did not send it"),
                               to=person["name"])
 
@@ -113,7 +134,9 @@ TOOL = {
         "type": "OBJECT",
         "properties": {
             "action": {"type": "STRING", "enum": ["style", "send", "read", "inbox"]},
-            "contact": {"type": "STRING"},
+            "contact": {"type": "STRING", "description": (
+                "the name exactly as the user says it, never translated: 'chú Khan' stays "
+                "'chú Khan', not 'Uncle Khan'. Or a phone number or email")},
             "text": {"type": "STRING", "description": "for send: the exact message"},
         },
         "required": ["action"],

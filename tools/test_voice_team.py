@@ -84,4 +84,14 @@ assert "+1555" in imessage.imessage({"action": "send", "contact": "nam", "text":
 assert "draft_create" not in rpc, "no draft before the yes"
 confirm.resolve(True); time.sleep(0.1)
 assert rpc[-2:] == ["draft_create", "draft_request_send"]
+for raw, full in (("214-555-0100", "+12145550100"), ("1 (214) 555-0100", "+12145550100"),
+                  ("0912 345 678", "+84912345678"), ("+84912345678", "+84912345678"), ("a@b.co", "a@b.co")):
+    assert imessage._dial(raw) == full, raw
+real_rpc = imessage._rpc
+imessage._rpc = lambda *_a, **_k: {"chats": [
+    {"chat_identifier": h, "display_name": "Chú Test", "chat_id": i}
+    for i, h in enumerate(("+842145550100", "+12145550100"))]}
+assert [p["handle"] for p in imessage._find("chú test")] == ["+12145550100"]
+imessage._rpc = real_rpc
+
 print("all passed")
