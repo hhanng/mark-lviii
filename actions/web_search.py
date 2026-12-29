@@ -165,6 +165,24 @@ def _ddg_news(query: str, max_results: int = 8) -> list[dict]:
     return results
 
 
+def _google_news(query: str, max_results: int = 8) -> list[dict]:
+    """Headlines from the last day, from Google News' public RSS search.
+
+    First because it is fresh: DDG news answered "AI news" with month-old and
+    stock-price stories. Raises when it cannot be reached."""
+    import xml.etree.ElementTree as ET
+    import requests
+    r = requests.get("https://news.google.com/rss/search", timeout=4,
+                     params={"q": f"{query} when:1d", "hl": "en-US", "gl": "US", "ceid": "US:en"})
+    r.raise_for_status()
+    out = []
+    for item in ET.fromstring(r.content).iter("item"):
+        source = (item.findtext("source") or "").strip()
+        out.append({"title": (item.findtext("title") or "").removesuffix(f" - {source}"),
+                    "source": source})          # its links are 300-character redirects
+    return out[:max_results]
+
+
 def _ddg_images(query: str, max_results: int = 12) -> list[dict]:
     DDGS = _get_ddgs()
     out = []
@@ -289,7 +307,7 @@ def _search(query: str) -> str:
 
 def _news(query: str) -> str:
     """
-    DDG first, Gemini as backup.
+    Google News first, then DDG, Gemini as backup.
 
     The old version raced both backends in parallel and kept the first answer.
     That burned one google_search grounding call on *every* news request —
@@ -307,6 +325,11 @@ def _news(query: str) -> str:
 
     def _ddg_attempt() -> str:
         return _format_news(ddg_query, _ddg_news(ddg_query, max_results=8))
+
+    text = _run_bounded(lambda: _format_news(ddg_query, _google_news(ddg_query)),
+                        timeout=5.0, label="Google News")
+    if text and not text.startswith("No news found"):
+        return text
 
     text = _run_bounded(_ddg_attempt, timeout=5.0, label="DDG news")
     if text and len(text) > 60 and not text.startswith("No news found"):
