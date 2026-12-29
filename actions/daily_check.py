@@ -1,8 +1,8 @@
 """Read Gmail, Google Calendar and Apple Reminders and hand the facts to the voice.
 
 Nothing is sent, edited or deleted. Tabs open with `open -g`, so they never cover
-the window the user is working in. A background watcher shows a macOS
-notification when a new bank alert email arrives.
+the window the user is working in. During the day a background watcher shows a
+macOS notification for new important mail or calendar events.
 """
 from __future__ import annotations
 
@@ -16,12 +16,13 @@ from pathlib import Path
 
 _BASE = Path(__file__).resolve().parents[1]
 _TOKENS = [_BASE / "config" / "token.json", _BASE.parents[1] / "token.json"]
-_SEEN = _BASE / "memory" / "alerts_seen.db"
+_SEEN = _BASE / "memory" / "notified.db"
 _MONEY_QUERY = ('newer_than:2d (overdraft OR overdrawn OR "negative balance" OR '
                 '"insufficient funds" OR "low balance" OR "payment declined")')
 _UNREAD_QUERY = "is:unread newer_than:3d -category:promotions -category:social"
+_IMPORTANT_QUERY = "is:unread is:important newer_than:1d -category:promotions -category:social"
 _TABS = ("https://mail.google.com", "https://calendar.google.com")
-_WATCH_SECONDS = 15 * 60
+_WATCH_SECONDS = 30 * 60
 _REMINDERS_SCRIPT = '''
 tell application "Reminders"
     set out to ""
@@ -109,26 +110,32 @@ def daily_check(parameters=None, player=None) -> str:
 
 
 def _notify(text: str) -> None:
-    script = 'on run argv\ndisplay notification (item 1 of argv) with title "Mochi: money alert"\nend run'
+    script = 'on run argv\ndisplay notification (item 1 of argv) with title "Mochi"\nend run'
     subprocess.run(["osascript", "-e", script, text], capture_output=True, timeout=10)
 
 
-def check_money_alerts(notify=_notify) -> int:
-    """Notify once per new bank alert. Returns how many were new."""
-    seen = set(json.loads(_SEEN.read_text())) if _SEEN.is_file() else set()
-    new = [m for m in _mails(_MONEY_QUERY, 5) if m["id"] not in seen]
-    for mail in new:
-        notify(f"{mail['subject']} ({mail['from']})"[:200])
-    if new:
-        _SEEN.write_text(json.dumps(sorted(seen | {m["id"] for m in new})))
-    return len(new)
+def check_new_items(notify=_notify) -> int:
+    """Notify once per new important mail or calendar event. Returns how many were sent."""
+    first_run = not _SEEN.is_file()
+    seen = set() if first_run else set(json.loads(_SEEN.read_text()))
+    money = _mails(_MONEY_QUERY, 5)
+    mails = {m["id"]: f"{m['subject']} ({m['from']})" for m in money + _mails(_IMPORTANT_QUERY, 5)}
+    events = {line: line for line in _events()}
+    new = {key: text for key, text in {**mails, **events}.items() if key not in seen}
+    # The first run only records what is already there, except money problems.
+    wanted = [k for k in new if not first_run or k in {m["id"] for m in money}]
+    for key in wanted[:5]:
+        notify(new[key][:200])
+    if new or first_run:
+        _SEEN.write_text(json.dumps(sorted(seen | set(new))))
+    return len(wanted[:5])
 
 
 def _watch() -> None:
     try:
-        check_money_alerts()
+        check_new_items()
     except Exception as exc:
-        print(f"[daily_check] money watch failed: {exc}")
+        print(f"[daily_check] watch failed: {exc}")
     _schedule(_WATCH_SECONDS)
 
 
