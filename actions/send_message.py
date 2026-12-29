@@ -331,6 +331,9 @@ def send_message(
     if not message_text:
         return outcome.failed("send_message", "no message text was given",
                               to=receiver)
+    if platform.lower() in ("imessage", "sms", "messages"):
+        from actions.imessage import imessage
+        return imessage({"action": "send", "contact": receiver, "text": message_text})
     if not _PYAUTOGUI:
         return outcome.failed(
             "send_message",
@@ -341,20 +344,24 @@ def send_message(
 
     preview = message_text[:50] + ("…" if len(message_text) > 50 else "")
     print(f"[SendMessage] 📨 {platform} → {receiver}: {preview}")
-    if player:
-        player.write_log(f"[msg] {platform} → {receiver}")   # the message itself IS the news
 
-    threading.Thread(
-        target=_send_and_report,
-        args=(player, platform, receiver, message_text),
-        daemon=True, name="send-message",
-    ).start()
+    def _do_send() -> str:
+        if player:
+            player.write_log(f"[msg] {platform} → {receiver}")
+        threading.Thread(
+            target=_send_and_report,
+            args=(player, platform, receiver, message_text),
+            daemon=True, name="send-message",
+        ).start()
+        return outcome.started("send_message", platform=platform, to=receiver)
 
-    # Sending opens an application, searches for a person and types — several
-    # seconds during which the old code held the whole conversation still. The
-    # answer goes out now and the result follows, which is the shape
-    # whatsapp_call.py settled on for the same reason.
-    return outcome.started("send_message", platform=platform, to=receiver)
+    from core import confirm
+    return confirm.request(
+        key=f"send_message:{platform}:{receiver}",
+        title=f"Send {platform} message to {receiver}",
+        detail=message_text,
+        run=_do_send,
+    )
 
 
 def _send_and_report(player, platform: str, receiver: str,

@@ -284,11 +284,21 @@ def delete_file(path: str, name: str = "") -> str:
             return f"Protected directory, cannot delete: {target.name}"
 
         original = target.resolve()
-        result   = _safe_trash(target)
-        if result.startswith("Moved to Trash"):
-            push_undo(f"deleted {original.name}",
-                      lambda p=original: _restore_from_trash(p))
-        return result
+
+        def _do_delete() -> str:
+            res = _safe_trash(target)
+            if res.startswith("Moved to Trash"):
+                push_undo(f"deleted {original.name}",
+                          lambda p=original: _restore_from_trash(p))
+            return res
+
+        from core import confirm
+        return confirm.request(
+            key=f"delete:{original}",
+            title=f"Delete '{original.name}'",
+            detail=f"Move to Trash: {original}",
+            run=_do_delete,
+        )
 
     except PermissionError:
         return f"Permission denied: {path}"

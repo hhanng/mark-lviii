@@ -83,6 +83,7 @@ from core                      import confirm as confirm_gate
 from core                      import audio_devices
 from core.action_loader        import discover_actions
 from core.echo                 import EchoGuard
+from core.stop_word import StopWordListener
 from core.viseme               import VisemeStream
 from core.wake_word            import (
     WakeWordDetector, is_ready as wake_is_ready, install_and_download as wake_install,
@@ -107,6 +108,7 @@ PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
 #
 # It is reassigned on every connect, so a model that runs out of quota is
 # stepped over and the assistant keeps talking instead of failing to start.
+DEFAULT_LANGUAGE    = "English"   # what Mochi speaks until asked for another
 LIVE_MODEL          = "models/gemini-3.1-flash-live-preview"
 CHANNELS            = 1
 SEND_SAMPLE_RATE    = 16000 
@@ -634,6 +636,8 @@ class JarvisLive:
         # guessed; see _play_audio.
         self._out_latency          = 0.20    # seconds, replaced with the real value
         self._tail_until           = 0.0     # monotonic time the echo tail expires
+        self._stop_word            = StopWordListener(self._on_stop_word)
+        self._stop_word.start()
         # Wall-clock time at which the audio written next will begin to sound.
         # The mouth is scheduled against this, never against "now": batches are
         # handed to the device far faster than they play, so "now" ran the lips
@@ -1005,7 +1009,7 @@ class JarvisLive:
         self.plugin_say(
             "[REMINDER — the user asked earlier to be reminded of this now]\n"
             f"{text}\n"
-            "Remind them now, briefly, in the language they speak with you. Do not call any tools."
+            "Remind them now, briefly. Do not call any tools."
         )
 
     def _routine_builtin(self, name: str, options: dict) -> None:
@@ -1052,14 +1056,13 @@ class JarvisLive:
             if not alerts:
                 return
             memory = load_memory()
-            lang_e = memory.get("identity", {}).get("language", {})
-            lang   = (lang_e.get("value", "") if isinstance(lang_e, dict) else str(lang_e)).strip() or "English"
+            lang = DEFAULT_LANGUAGE
             for alert in alerts:
                 if not self.session:
                     return
                 msg = (
                     f"{alert}\n\n"
-                    f"Inform the user about this development naturally in {lang}. "
+                    f"Inform the user about this development naturally in {lang}, or the language the user asked you to speak. "
                     "One brief sentence only."
                 )
                 await self.session.send_client_content(
@@ -1342,9 +1345,22 @@ class JarvisLive:
         except Exception:
             pass
 
+    def _on_stop_word(self) -> None:
+        """ "Mochi, stop" was heard — called on the recogniser's own thread."""
+        if self._loop and self._is_speaking:
+            print("[Stop word] heard")
+            self._loop.call_soon_threadsafe(self.interrupt)
+
     def interrupt(self) -> None:
         """Stop JARVIS mid-speech: drain queued audio and open mic immediately."""
-        self._interrupted = True
+        # The flag discards what is still arriving, up to turn_complete. When the
+        # whole reply has already arrived there is no turn_complete left to clear
+        # it, and it would swallow the next answer instead.
+        arrived = (self._is_speaking and self._turn_done_event is not None
+                   and self._turn_done_event.is_set())
+        self._interrupted = not arrived
+        if arrived:
+            confirm_gate.voice_lapse()      # a question cut off is not a question asked
         q = self.audio_in_queue
         if q:
             drained = 0
@@ -1841,14 +1857,10 @@ class JarvisLive:
             # the echo of what we are playing right now", sustained long enough
             # that a cough or a keystroke cannot trigger it.
             if jarvis_speaking:
-                # Nothing is streamed while JARVIS talks.
-                #
-                # Interrupting by voice used to live here: `EchoGuard` can pick a
-                # user out from under our own echo, and `core/echo.py` still does
-                # that for the tail below. Re-enabling is small — classify each
-                # block here and call interrupt() after `required_blocks` of
-                # agreement — but it depends on the listener's room, so it stays
-                # out until it can be tried on real hardware.
+                # Nothing is streamed while JARVIS talks. The one thing listened
+                # for is "Mochi, stop", recognised on this Mac (core/stop_word).
+                if not self.ui.muted and (not self._ptt_enabled or self._ptt_held):
+                    self._stop_word.speaking()
                 return
 
             # ── Echo tail ────────────────────────────────────────────────────
@@ -2027,6 +2039,7 @@ class JarvisLive:
                             # twice AND made the avatar mouth it twice.
                             if txt and not _is_repeat_chunk(txt, out_buf):
                                 out_buf.append(txt)
+                                confirm_gate.note_spoken()
                                 # Hand the words to the mouth as they arrive, so
                                 # the avatar can form the consonants the audio
                                 # alone cannot show. Pure string work — it adds
@@ -2047,6 +2060,7 @@ class JarvisLive:
                             # flag and skip all further processing for that turn.
                             if self._interrupted:
                                 self._interrupted = False
+                                confirm_gate.voice_lapse()
                                 in_buf  = []
                                 out_buf = []
                                 self._visemes.reset()
@@ -2083,6 +2097,7 @@ class JarvisLive:
                                         "ts": datetime.now().isoformat(),
                                     }))
                             out_buf = []
+                            confirm_gate.voice_turn(full_in, full_out)
 
                             if self._vision_close_pending:
                                 # This turn_complete IS the vision answer — close camera + release busy flag
@@ -2261,7 +2276,7 @@ class JarvisLive:
             e = identity.get(k, {})
             return (e.get("value", "") if isinstance(e, dict) else str(e)).strip()
 
-        lang = _val("language")
+        lang = DEFAULT_LANGUAGE
         name = _val("name")
         time_str = datetime.now().strftime("%H:%M")
 
@@ -2284,11 +2299,8 @@ class JarvisLive:
 
         # ── Phase 1: instant greeting ─────────────────────────────────────────
         # The briefing fires before the user has said anything, so the
-        # remembered language is the only signal there is. It is a starting
-        # point, not a setting: the moment they reply, their language wins.
-        lang_clause = (f" Speak this greeting in {lang}, then follow the "
-                       f"user's own language from their first reply onward."
-                       if lang else "")
+        # default language applies (see [LANGUAGE] in core/prompt.txt).
+        lang_clause = f" Speak this greeting in {lang}."
         name_clause = f" Address the user as {name}." if name else ""
 
         # Inject last session context if available — pop removes it so it's never repeated
@@ -2326,8 +2338,7 @@ class JarvisLive:
         async def _deliver_news():
             try:
                 lang_str = (f" Speak in {lang} unless the user has since "
-                            f"spoken another language, in which case use theirs."
-                            if lang else "")
+                            f"asked you to speak another language.")
 
                 # Wait for news fetch (already running) and Phase 1 turn-complete
                 # in parallel — whichever takes longer determines the wait time
@@ -2470,12 +2481,11 @@ class JarvisLive:
                     try:
                         alerts = await asyncio.to_thread(monitor_check_all)
                         memory = load_memory()
-                        lang_e = memory.get("identity", {}).get("language", {})
-                        lang   = (lang_e.get("value", "") if isinstance(lang_e, dict) else str(lang_e)).strip() or "English"
+                        lang = DEFAULT_LANGUAGE
                         for alert in alerts:
                             msg = (
                                 f"{alert}\n\n"
-                                f"Inform the user about this development naturally in {lang}. "
+                                f"Inform the user about this development naturally in {lang}, or the language the user asked you to speak. "
                                 "One brief sentence only."
                             )
                             await self.session.send_client_content(
@@ -2729,6 +2739,7 @@ class JarvisLive:
             show = self.ui.show_confirm,
             hide = self.ui.hide_confirm,
             log  = self.ui.write_log,
+            say  = self.plugin_say,
         )
         set_trim_notifier(self.ui.write_log)
 

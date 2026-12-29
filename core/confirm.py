@@ -22,6 +22,9 @@ THE DESIGN HERE
          IMMEDIATELY with a sentence for the model to say out loud.
       3. If — and only if — the user presses CONFIRM, the UI calls `resolve()`,
          which runs the stored callable off the Qt thread.
+      4. Or the user says yes. main.py passes what the MICROPHONE heard to
+         `voice_turn()`; the model has no way to call it. The yes counts only as
+         the whole reply to the question, right after the assistant asked it.
 
     Nothing blocks. The model keeps talking while the banner is up, so this
     costs no latency at all; in fact it is cheaper than the old gate, which
@@ -35,8 +38,10 @@ WHAT BELONGS HERE AND WHAT DOES NOT
 
 from __future__ import annotations
 
+import re
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -59,6 +64,9 @@ class _Pending:
     # (plugins/screen_agent) is released at once.
     report:    Optional[Callable[[str], None]] = None
     on_cancel: Optional[Callable[[], None]] = None
+    # Spoken answers: asking -> armed (question was spoken) -> lapsed (the talk moved on).
+    voice:     str = "asking"
+    spoken:    bool = False
 
 
 _pending: Optional[_Pending] = None
@@ -69,12 +77,13 @@ _lock = threading.Lock()
 _show_cb: Optional[Callable[[str, str], None]] = None
 _hide_cb: Optional[Callable[[], None]] = None
 _log_cb:  Optional[Callable[[str], None]] = None
+_say_cb:  Optional[Callable[[str], None]] = None
 
 
-def bind(show, hide, log=None) -> None:
+def bind(show, hide, log=None, say=None) -> None:
     """Wire this module to the HUD. Called once from main.py at startup."""
-    global _show_cb, _hide_cb, _log_cb
-    _show_cb, _hide_cb, _log_cb = show, hide, log
+    global _show_cb, _hide_cb, _log_cb, _say_cb
+    _show_cb, _hide_cb, _log_cb, _say_cb = show, hide, log, say
 
 
 def _log(msg: str) -> None:
@@ -119,6 +128,12 @@ def request(key: str, title: str, detail: str, run: Callable[[], str],
                 f"not available, so I have not done it.")
 
     with _lock:
+        p = _pending
+        if (p and p.voice == "armed" and time.monotonic() - p.at <= TIMEOUT_SECONDS
+                and (p.key, p.title, p.detail) == (key, title, detail)):
+            # The model called again on hearing the yes. Replacing the question
+            # here would throw that yes away.
+            return "[CONFIRMATION_PENDING] Already asked; the app is handling the user's answer."
         _pending = _Pending(key=key, title=title, detail=detail,
                             run=run, at=time.monotonic(),
                             report=report, on_cancel=on_cancel)
@@ -133,9 +148,12 @@ def request(key: str, title: str, detail: str, run: Callable[[], str],
 
     _log(f"SYS: Awaiting confirmation — {title}")
     return (
-        f"[CONFIRMATION_PENDING] I have put a confirmation on screen for: {title}. "
-        f"Say ONE short sentence in the user's own language telling them you need "
-        f"them to confirm it on the HUD before you do it. Do not claim it is done."
+        f"[CONFIRMATION_PENDING] NOT done yet. {title}. Content: {detail}\n"
+        f"Now say in the user's own language exactly who or what this affects and the "
+        f"content (word for word for a message, a short summary for a long task), then "
+        f"ask for a yes. The app hears the yes itself and does it: do NOT call this tool "
+        f"again on a yes, and do not claim it is done until you are told the result. If "
+        f"they want a change, call the tool again with the new content."
     )
 
 
@@ -215,3 +233,71 @@ def pending_since() -> Optional[float]:
         if _pending is None or time.monotonic() - _pending.at > TIMEOUT_SECONDS:
             return None
         return _pending.at
+
+
+# ── Spoken answers ───────────────────────────────────────────────────────────
+# Diacritics are kept on purpose: without them "đừng" (don't) reads as "đúng" (right).
+_YES = set("ok okay oke okê okie yes yeah yep yup sure confirm confirmed approve send go do "
+           "ừ ừa ừm ờ đồng đúng được gửi làm chạy duyệt chốt xác".split())
+_FILLER = set("đi nha nhé nhá luôn rồi mochi ơi it please now ahead that đó đấy á giùm giúp tao "
+              "mình em ý nhận vậy right".split())
+_NO = set("no nope not don't dont cancel stop wait không khong ko đừng thôi khoan hủy huỷ dừng chưa".split())
+
+
+def spoken_answer(text: str) -> Optional[bool]:
+    """True for a plain yes, False for a no, None for anything else."""
+    low = unicodedata.normalize("NFC", str(text or "")).lower().replace("\u2019", "'")
+    words = re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)?|\d+", low)
+    if not words or len(words) > 8:
+        return None
+    if any(w in _NO for w in words):
+        return False
+    if "?" in low or not all(w in _YES or w in _FILLER for w in words):
+        return None
+    return True if any(w in _YES for w in words) else None
+
+
+def note_spoken() -> None:
+    """The assistant is speaking; called for each piece of its transcript."""
+    with _lock:
+        if _pending is not None:
+            _pending.spoken = True
+
+
+def voice_lapse() -> None:
+    """The question was cut off or the talk moved on: only the button counts now."""
+    with _lock:
+        if _pending is not None:
+            _pending.voice = "lapsed"
+
+
+def voice_turn(heard: str, spoke: str) -> None:
+    """End of one exchange: `heard` from the microphone, `spoke` by the assistant."""
+    with _lock:
+        p = _pending
+        if p is None:
+            return
+        expired = time.monotonic() - p.at > TIMEOUT_SECONDS
+        state = "lapsed" if expired else p.voice
+        if state == "asking":
+            if p.spoken:
+                p.voice = "armed"
+            return
+        answer = spoken_answer(heard) if heard else None
+        if answer is None:
+            if heard or spoke:
+                p.voice = "lapsed"
+            return
+    if answer is False:
+        resolve(False)
+        return
+    if state == "lapsed":
+        if _say_cb:
+            _call(_say_cb, f"NOT done: '{p.title}' was not confirmed, because the user's yes did not come "
+                           "right after the question. Say so, and call the tool again if they still want it.")
+        return
+    if p.report is None and _say_cb:
+        p.report = lambda result: _call(
+            _say_cb, f"The user confirmed '{p.title}'. Tell them the outcome in one short sentence, in "
+                     f"their language, exactly as this says: {result}")
+    resolve(True)

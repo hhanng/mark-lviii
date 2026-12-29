@@ -229,8 +229,8 @@ def format_memory_for_prompt(memory: dict | None) -> str:
             # English" line written months ago reads like a standing order and
             # was one of the reasons a Turkish question came back in English.
             core_lines.append(
-                f"Has spoken to you in: {val} (an observation about the past — "
-                f"always answer in the language of their CURRENT message)")
+                f"Also speaks: {val} (not a request to answer in it; "
+                f"[LANGUAGE] decides what you speak)")
         else:
             core_lines.append(f"{field.title()}: {val}")
     for key, entry in identity.items():
