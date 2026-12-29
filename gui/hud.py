@@ -292,7 +292,9 @@ class HudCanvas(QWidget):
             x0 = m if sx > 0 else W - m
             y0 = m if sy > 0 else H - m
             p.drawLine(QLineF(x0, y0 + sy * (cut + arm), x0, y0 + sy * cut))
-            p.drawLine(QLineF(x0, y0 + sy * cut, x0 + sx * cut, y0))
+            bend = QPainterPath(QPointF(x0, y0 + sy * cut))
+            bend.quadTo(QPointF(x0, y0), QPointF(x0 + sx * cut, y0))
+            p.drawPath(bend)
         p.setFont(px_font(10, QFont.Weight.DemiBold, spacing=2.2))
         p.setPen(QPen(blend(C.PRI, 0.55)))
         p.drawText(QRectF(m + 24, m + 8, 260, 16), Qt.AlignmentFlag.AlignVCenter, "VOICE INTERFACE")
@@ -1022,20 +1024,18 @@ class HudCanvas(QWidget):
         p.drawText(QRectF(0, sy, W, 22), Qt.AlignmentFlag.AlignCenter, txt)
         amp = self._amp_disp
         if hud:
-            # brackets round the word, and an oscilloscope line under it
-            bx = tw / 2 + 18
-            p.setPen(QPen(with_alpha(col, 0.8), 1.4))
+            # a pill round the word, and an oscilloscope line under it
+            bx = tw / 2 + 22
+            p.setPen(QPen(with_alpha(col, 0.6), 1.2))
+            p.setBrush(QBrush(with_alpha(col, 0.06)))
+            p.drawRoundedRect(QRectF(cx - bx, sy - 2, bx * 2, 26), 13, 13)
             for sg in (-1, 1):
                 x = cx + sg * bx
-                p.drawLine(QLineF(x, sy + 2, x, sy + 20))
-                p.drawLine(QLineF(x, sy + 2, x - sg * 6, sy + 2))
-                p.drawLine(QLineF(x, sy + 20, x - sg * 6, sy + 20))
                 lg = QLinearGradient(x + sg * 8, 0, x + sg * 130, 0)
                 lg.setColorAt(0.0, with_alpha(col, 0.6))
                 lg.setColorAt(1.0, with_alpha(col, 0.0))
                 p.setPen(QPen(QBrush(lg), 1))
                 p.drawLine(QLineF(x + sg * 8, sy + 11, x + sg * 130, sy + 11))
-                p.setPen(QPen(with_alpha(col, 0.8), 1.4))
             wy = sy + 50
             span = min(W * 0.62, 460.0)
             N = 120

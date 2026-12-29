@@ -23,6 +23,7 @@ import psutil
 # Before any Qt import: Qt's video backend prints signed stream URLs otherwise.
 os.environ.setdefault("QT_LOGGING_RULES", "qt.multimedia.*=false")
 
+from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QApplication
 
 from gui import hud as _gui_hud
@@ -102,6 +103,10 @@ class JarvisUI:
         _apply_ui_scale()
         self._app = QApplication.instance() or QApplication(sys.argv)
         self._app.setStyle("Fusion")
+        # Run from a plain Python process, the Dock would show Python's own icon.
+        icon = Path(__file__).resolve().parent / "config" / "mochi.png"
+        if icon.is_file():
+            self._app.setWindowIcon(QIcon(str(icon)))
         self._win = MainWindow(face_path)
         self.root = _RootShim(self._app)
         self._win.show()

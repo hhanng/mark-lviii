@@ -109,14 +109,14 @@ class LockScreen(QWidget):
         self._key.setFixedWidth(300)
         self._key.setFont(hud_font(9))
         self._key.setStyleSheet(f"QLineEdit {{ background: {C.DARK}; color: {C.TEXT}; "
-                                f"border: 1px solid {C.BORDER_B}; border-radius: 3px; padding: 6px; }}")
+                                f"border: 1px solid {C.BORDER_B}; border-radius: 9px; padding: 6px; }}")
         self._key.returnPressed.connect(self._try_key)
         self._go = QPushButton(t("ui.lock.unlock"))
         self._go.setCursor(Qt.CursorShape.PointingHandCursor)
         self._go.setFont(hud_font(8, QFont.Weight.Bold))
         self._go.setFixedHeight(30)
         self._go.setStyleSheet(f"QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI}; "
-                               f"border: 1px solid {C.PRI}; border-radius: 3px; padding: 0 14px; }}")
+                               f"border: 1px solid {C.PRI}; border-radius: 9px; padding: 0 14px; }}")
         self._go.clicked.connect(self._try_key)
         row.addStretch(1)
         row.addWidget(self._key)

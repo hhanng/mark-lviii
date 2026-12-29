@@ -25,7 +25,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from gui.style import blend, px_font, with_alpha
+from gui.style import blend, px_font, soft_path, with_alpha
 from gui.theme import C, qcol
 
 try:
@@ -233,9 +233,7 @@ def _render_ground(W: int, H: int, dpr: float, lines, core) -> QPixmap:
     for line in lines:
         if len(line) < 2:
             continue
-        path = QPainterPath(line[0])
-        for q in line[1:]:
-            path.lineTo(q)
+        path = soft_path(line, 18)
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(with_alpha(C.PRI, 0.07 * max(0.4, g)), 4))
         p.drawPath(path)
@@ -247,10 +245,6 @@ def _render_ground(W: int, H: int, dpr: float, lines, core) -> QPixmap:
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(with_alpha(C.PRI, 0.8), 1.2))
         p.drawEllipse(line[-1], 3.2, 3.2)
-        # a short tick across every bend
-        for q in line[1:-1]:
-            p.setPen(QPen(with_alpha(C.PRI, 0.55), 1))
-            p.drawEllipse(q, 1.4, 1.4)
 
     # the screen's edges: rulers on both sides and brackets in the corners
     p.setPen(QPen(with_alpha(C.PRI, 0.16), 1))
@@ -396,16 +390,17 @@ class Dock(QWidget):
         pg.setColorAt(1.0, with_alpha(C.PRI, 0.02))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(pg))
-        p.drawPolygon(plate)
+        p.drawPath(soft_path(plate, 14, closed=True))
         # the rule along the top, rising over the plate
         lg = QLinearGradient(0, 0, W, 0)
         lg.setColorAt(0.0, with_alpha(C.PRI, 0.05))
         lg.setColorAt(0.5, with_alpha(C.PRI, 0.55))
         lg.setColorAt(1.0, with_alpha(C.PRI, 0.05))
         p.setPen(QPen(QBrush(lg), 1))
-        p.drawPolyline(QPolygonF([QPointF(0, base), QPointF(x0 - 20, base), QPointF(x0, 3),
-                                  QPointF(x1, 3), QPointF(x1 + 20, base), QPointF(W, base)]))
-        p.setPen(QPen(qcol(C.PRI), 2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(soft_path([QPointF(0, base), QPointF(x0 - 20, base), QPointF(x0, 3),
+                              QPointF(x1, 3), QPointF(x1 + 20, base), QPointF(W, base)], 14))
+        p.setPen(QPen(qcol(C.PRI), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawLine(QLineF(x0 + 8, 3, x0 + 48, 3))
         p.drawLine(QLineF(x1 - 48, 3, x1 - 8, 3))
         # status on the left, shortcuts on the right, in the band under the rule
@@ -468,7 +463,7 @@ class _Seg(QWidget):
             b.setStyleSheet(
                 f"QPushButton {{ background: {C.PRI_GHO if on else 'transparent'};"
                 f" color: {C.WHITE if on else C.TEXT_DIM};"
-                f" border: 1px solid {C.PRI if on else C.BORDER_A}; border-radius: 0px; }}"
+                f" border: 1px solid {C.PRI if on else C.BORDER_A}; border-radius: 10px; }}"
                 f"QPushButton:hover {{ color: {C.WHITE}; border-color: {C.PRI}; }}")
         if emit:
             self.picked.emit(value)
@@ -516,7 +511,7 @@ class AppearanceOverlay(QFrame):
         super().__init__(parent)
         self.setObjectName("AppearanceOverlay")
         self.setStyleSheet(f"#AppearanceOverlay {{ background: {C.BG}; border: 1px solid {C.BORDER_B};"
-                           f" border-radius: 0px; }}")
+                           f" border-radius: 10px; }}")
         self.setFixedWidth(520)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 18, 22, 18)

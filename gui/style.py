@@ -16,8 +16,10 @@ palette at paint time, so it re-themes for free.
 """
 from __future__ import annotations
 
+import math
+
 from PyQt6.QtCore import QPointF, QRectF
-from PyQt6.QtGui import QColor, QFont, QPolygonF
+from PyQt6.QtGui import QColor, QFont, QPainterPath, QPolygonF
 
 from gui.theme import C
 
@@ -91,18 +93,33 @@ def with_alpha(col, a: float) -> QColor:
 
 
 def chamfer(r: QRectF, cut: float, corners=("tl", "br")) -> QPolygonF:
-    """A rectangle with the named corners cut at 45° — the HUD's panel shape."""
-    x0, y0, x1, y1 = r.left(), r.top(), r.right(), r.bottom()
-    pts = [QPointF(x0 + cut, y0)] if "tl" in corners else [QPointF(x0, y0)]
-    pts += ([QPointF(x1 - cut, y0), QPointF(x1, y0 + cut)] if "tr" in corners
-            else [QPointF(x1, y0)])
-    pts += ([QPointF(x1, y1 - cut), QPointF(x1 - cut, y1)] if "br" in corners
-            else [QPointF(x1, y1)])
-    pts += ([QPointF(x0 + cut, y1), QPointF(x0, y1 - cut)] if "bl" in corners
-            else [QPointF(x0, y1)])
-    if "tl" in corners:
-        pts.append(QPointF(x0, y0 + cut))
-    return QPolygonF(pts)
+    """The HUD's panel shape. Mochi's look is soft, so every corner is rounded;
+    `corners` is accepted for the callers that once cut only some of them."""
+    rad = min(max(float(cut) * 1.6, 10.0), r.width() / 2, r.height() / 2)
+    path = QPainterPath()
+    path.addRoundedRect(r, rad, rad)
+    return path.toFillPolygon()
+
+
+def soft_path(points, rad: float = 14.0, closed: bool = False) -> QPainterPath:
+    """A line through `points` with every bend rounded."""
+    pts = [QPointF(q) for q in points]
+    n = len(pts)
+
+    def toward(a, b):
+        d = math.hypot(b.x() - a.x(), b.y() - a.y())
+        k = min(rad, d / 2) / d if d else 0.0
+        return QPointF(a.x() + (b.x() - a.x()) * k, a.y() + (b.y() - a.y()) * k)
+
+    path = QPainterPath(toward(pts[0], pts[1]) if closed else pts[0])
+    for i in (list(range(1, n)) + [0] if closed else range(1, n - 1)):
+        path.lineTo(toward(pts[i], pts[i - 1]))
+        path.quadTo(pts[i], toward(pts[i], pts[(i + 1) % n]))
+    if closed:
+        path.closeSubpath()
+    else:
+        path.lineTo(pts[-1])
+    return path
 
 
 def btn_css(kind: str = "dim", align: str = "left") -> str:
@@ -111,37 +128,37 @@ def btn_css(kind: str = "dim", align: str = "left") -> str:
     kind: "primary" (the main action), "dim" (ordinary), "on" / "off" (a switch),
     "choice" (one of two equal options — neither reads as disabled)."""
     pad = "padding: 0 10px;" if align == "left" else "padding: 0 6px;"
-    base = f"text-align: {align}; {pad} border-radius: 0px;"
+    base = f"text-align: {align}; {pad} border-radius: 10px;"
     if kind == "primary":
         return f"""
             QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
-                border: 1px solid {C.PRI_DIM}; border-left: 3px solid {C.PRI}; {base} }}
+                border: 1px solid {C.PRI_DIM}; border-left: 1px solid {C.PRI}; {base} }}
             QPushButton:hover {{ border-color: {C.PRI}; color: {C.WHITE}; }}
             QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"""
     if kind == "on":
         return f"""
             QPushButton {{ background: {C.PANEL2}; color: {C.GREEN};
-                border: 1px solid {C.GREEN_D}; border-left: 3px solid {C.GREEN}; {base} }}
+                border: 1px solid {C.GREEN_D}; border-left: 1px solid {C.GREEN}; {base} }}
             QPushButton:hover {{ border-color: {C.GREEN}; }}
             QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"""
     if kind == "choice":
         return f"""
             QPushButton {{ background: {C.PANEL2}; color: {C.PRI};
-                border: 1px solid {C.BORDER_A}; border-left: 3px solid {C.PRI_DIM}; {base} }}
+                border: 1px solid {C.BORDER_A}; border-left: 1px solid {C.PRI_DIM}; {base} }}
             QPushButton:hover {{ color: {C.WHITE}; border-color: {C.BORDER_B}; }}"""
     # "dim" and "off"
     return f"""
         QPushButton {{ background: {C.PANEL}; color: {C.TEXT_MED if kind == 'dim' else C.TEXT_DIM};
-            border: 1px solid {C.BORDER}; border-left: 3px solid {C.BORDER_A}; {base} }}
+            border: 1px solid {C.BORDER}; border-left: 1px solid {C.BORDER_A}; {base} }}
         QPushButton:hover {{ color: {C.PRI}; border-color: {C.BORDER_B};
-            border-left: 3px solid {C.PRI_DIM}; }}
+            border-left: 1px solid {C.PRI_DIM}; }}
         QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"""
 
 
 def scroll_css() -> str:
     return f"""
         QScrollBar:vertical {{ background: transparent; width: 6px; border: none; margin: 2px 0; }}
-        QScrollBar::handle:vertical {{ background: {C.BORDER_B}; min-height: 20px; }}
+        QScrollBar::handle:vertical {{ background: {C.BORDER_B}; min-height: 20px; border-radius: 3px; }}
         QScrollBar::handle:vertical:hover {{ background: {C.PRI_DIM}; }}
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; border: none; }}
         QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
