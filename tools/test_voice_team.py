@@ -8,6 +8,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from actions import ai_team, imessage
 from core import confirm
 
+# Never the real Hub: an approval here would text a real person.
+imessage._HUB = Path("/nonexistent/imessage-hub")
+imessage._TOKEN = Path("/nonexistent/token")
+approved = []
+imessage._approve = lambda i: approved.append(i) or {"sent": True}
+
 ran, said = [], []
 confirm.bind(lambda *_: None, lambda: None, say=said.append)
 
@@ -77,13 +83,13 @@ def fake(action, params, timeout=30):
     rpc.append(action)
     return {"imsg_list_chats": {"chats": [{"chat_identifier": "+1555", "display_name": "Nam", "chat_id": 1},
                                           {"chat_identifier": "+1666", "display_name": "Nam Anh", "chat_id": 2}]},
-            "draft_create": {"id": 7}, "draft_request_send": {"sent": True}}[action]
+            "draft_create": {"id": 7}}[action]
 imessage._rpc = fake
 assert "status=ask" in imessage.imessage({"action": "send", "contact": "na", "text": "yo"})
 assert "+1555" in imessage.imessage({"action": "send", "contact": "nam", "text": "yo"})
 assert "draft_create" not in rpc, "no draft before the yes"
 confirm.resolve(True); time.sleep(0.1)
-assert rpc[-2:] == ["draft_create", "draft_request_send"]
+assert rpc[-1] == "draft_create" and approved == [7]
 for raw, full in (("214-555-0100", "+12145550100"), ("1 (214) 555-0100", "+12145550100"),
                   ("0912 345 678", "+84912345678"), ("+84912345678", "+84912345678"), ("a@b.co", "a@b.co")):
     assert imessage._dial(raw) == full, raw
@@ -92,6 +98,16 @@ imessage._rpc = lambda *_a, **_k: {"chats": [
     {"chat_identifier": h, "display_name": "Chú Test", "chat_id": i}
     for i, h in enumerate(("+842145550100", "+12145550100"))]}
 assert [p["handle"] for p in imessage._find("chú test")] == ["+12145550100"]
+imessage._rpc = real_rpc
+
+# One yes sends, through the Hub's own approval command; no yes, no approval.
+approved.clear()
+imessage._rpc = lambda action, *_a, **_k: {"id": 7} if action == "draft_create" else {}
+imessage.imessage({"action": "send", "contact": "+12145550100", "text": "hi"})
+time.sleep(0.1); assert approved == [], "nothing may be approved before the yes"
+read_back(); confirm.voice_turn("đừng gửi", ""); time.sleep(0.1); assert approved == []
+imessage.imessage({"action": "send", "contact": "+12145550100", "text": "hi"})
+read_back(); confirm.voice_turn("ok gửi đi", ""); time.sleep(0.1); assert approved == [7]
 imessage._rpc = real_rpc
 
 print("all passed")

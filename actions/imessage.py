@@ -1,12 +1,14 @@
 """iMessage through the local iMessage Hub (127.0.0.1:8765).
 
-Sending waits for the user's own yes (core/confirm.py), then goes through the
-Hub's draft queue. The Hub may still show its own macOS dialog when incoming
-texts were read recently; this file never works around that.
+Sending waits for the user's own yes (core/confirm.py), then approves the Hub
+draft with the Hub's command for a person's approval. The owner chose this on
+2026-12-29 so that one yes is enough: the Hub's own macOS dialog is skipped here,
+and only here. So _approve() must never run outside a confirm.request() callback.
 """
 from __future__ import annotations
 
 import json
+import subprocess
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -15,6 +17,7 @@ from core import confirm, outcome
 
 _URL = "http://127.0.0.1:8765/api/rpc"
 _TOKEN = Path.home() / ".imessage-hub" / "token"
+_HUB = Path.home() / ".imessage-hub" / "venv" / "bin" / "imessage-hub"
 
 
 def _rpc(action: str, params: dict, timeout: float = 30.0) -> dict:
@@ -31,6 +34,15 @@ def _rpc(action: str, params: dict, timeout: float = 30.0) -> dict:
             return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"iMessage Hub: {e.read().decode('utf-8', 'replace')[:300]}") from e
+
+
+def _approve(draft_id: int) -> dict:
+    r = subprocess.run([str(_HUB), "approve", str(int(draft_id)), "--yes"],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        why = (r.stderr or r.stdout).strip().splitlines() or ["no reason given"]
+        return {"sent": False, "message": why[-1][:300]}
+    return json.loads(r.stdout)
 
 
 def _is_handle(text: str) -> bool:
@@ -88,12 +100,15 @@ def _send(contact: str, text: str) -> str:
     def run() -> str:
         draft = _rpc("draft_create", {"recipient_handle": person["handle"], "recipient_name": person["name"],
                                       "chat_id": person["chat_id"], "body": text})
-        # The Hub may hold this open for its own 120 s dialog.
-        res = _rpc("draft_request_send", {"draft_id": draft["id"]}, timeout=150)
+        try:
+            res = _approve(draft["id"])
+        except subprocess.TimeoutExpired:
+            return outcome.unverified("imessage", "the Hub took too long; check Messages before sending again",
+                                      to=person["name"])
         if res.get("sent"):
             return outcome.unverified("imessage", "handed to Messages; it shows there if delivery fails",
                                       to=person["name"])
-        return outcome.failed("imessage", str(res.get("message") or res.get("reason") or "the Hub did not send it"),
+        return outcome.failed("imessage", str(res.get("message") or res.get("error") or "the Hub did not send it"),
                               to=person["name"])
 
     return confirm.request(key="imessage", title=f"Send iMessage to {person['name']} ({person['handle']})",
