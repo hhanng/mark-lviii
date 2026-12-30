@@ -9,8 +9,15 @@
 config/api_keys.json
 config/api_keys.json.tmp
 config/*.tmp
+# backups and set-aside copies still hold the key
+config/*.bak*
+config/*.broken-*
+*.bak
+*.bak-*
+*.bak.*
 # the dashboard's TLS private key and certificate
 config/certs/
+config/certs/old-*/
 # a LINKED WhatsApp session — committing it hands somebody your WhatsApp account
 config/whatsapp_web/
 # Google OAuth tokens & client secrets
@@ -19,6 +26,8 @@ config/whatsapp_web/
 *credentials*.json
 .env
 .env.*
+.env.bak
+.env.bak*
 
 # ── Personal data the assistant accumulates about you ─────────────────────────
 memory/long_term.json

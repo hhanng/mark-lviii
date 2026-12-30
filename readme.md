@@ -31,7 +31,7 @@ Your key is stored on your computer in `config/api_keys.json`. Voice audio is se
 
 These stay on your computer and are not committed:
 
-- `config/api_keys.json` and any Google `token.json` or `credentials.json`
+- `config/api_keys.json`, its backups (`*.bak`, `*.bak-*`, `config/*.bak*`), and any Google `token.json` or `credentials.json`
 - iMessage Hub tokens under `~/.imessage-hub/`
 - `memory/long_term.json`, `memory/long_term.md`, notes, activity log, briefing state, and style profile or social-export text
 - `config/people.json`, reminder databases, `Mochi.log`, and other `*.log` files
