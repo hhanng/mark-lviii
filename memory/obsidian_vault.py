@@ -1,22 +1,32 @@
 """Obsidian vault backend for Mochi's long-term memory.
 
-Design principles:
+Security & durability invariants:
 - Vault markdown files are the source of truth for long-term facts.
-- Atomic writes (0o600 temp file + os.replace) under a re-entrant lock.
-- Mochi NEVER overwrites owner-authored text: Mochi only edits inside
-  ``<!-- mochi:start --> ... <!-- mochi:end -->`` blocks (or appends one).
-- Live mtime tracking: manual edits in Obsidian are automatically picked up.
-- Trust boundary: owner-written profile notes (Về tôi, Người, Dự án, Học,
-  Nhật ký, Mochi) are trusted; Inbox/ and pasted chat blocks are untrusted
-  and taint the current turn via ``core.secguard``.
-- Phone numbers are NEVER stored in ``Người/`` notes; contacts link by name
-  and aliases to Apple Contacts / iMessage Hub.
+- Atomic writes (full os.write loop + fsync + os.replace, 0o600) under an RLock,
+  with optimistic mtime conflict retry so concurrent Obsidian edits are never lost.
+- Mochi NEVER overwrites owner-authored text: Mochi only edits inside paired
+  full-line ``<!-- mochi:start --> ... <!-- mochi:end -->`` blocks (or appends
+  a new block if ``mochi:end`` is missing), and updates frontmatter in-place
+  without destroying owner comments, nested YAML, or formatting.
+- Cryptographic fact signing: only lines signed by ``upsert_fact`` with the
+  vault's local HMAC key (``.obsidian/.mochi_fact_key``) are parsed as trusted
+  facts, and each note path enforces its allowed categories. External data
+  (GitHub PR/issue titles, briefings, Inbox) is sanitized and NEVER becomes a
+  trusted fact.
+- Trust boundary: Inbox/ (including images/PDFs), symlinks resolving outside
+  the vault, and pasted chat transcripts are ALWAYS untrusted.
+- Phone numbers are scrubbed on EVERY vault write path (never stored in vault).
+- One-time, idempotent migration with timestamped backups and a migration marker.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
+import shutil
 import threading
 import unicodedata
 from datetime import datetime
@@ -25,6 +35,8 @@ from typing import Any
 
 MOCHI_START = "<!-- mochi:start -->"
 MOCHI_END = "<!-- mochi:end -->"
+GITHUB_START = "<!-- mochi:github:start -->"
+GITHUB_END = "<!-- mochi:github:end -->"
 
 FACT_CATEGORIES = (
     "identity",
@@ -48,28 +60,51 @@ DIR_TEMPLATES = "Templates"
 
 INTERNSHIP_TRACKER_REL = f"{DIR_PROJECTS}/Internship Tracker.md"
 QUICK_NOTES_REL = f"{DIR_MOCHI}/Ghi chú nhanh.md"
+RULES_REL = f"{DIR_MOCHI}/Quy tắc.md"
+WISHES_REL = f"{DIR_MOCHI}/Ước muốn.md"
+NOTES_REL = f"{DIR_MOCHI}/Ghi chú.md"
 GUIDE_FILENAME = "_Hướng dẫn.md"
 
+MIGRATION_MARKER_REL = ".obsidian/mochi_migration.json"
+FACT_KEY_REL = ".obsidian/.mochi_fact_key"
+
+_INBOX_ATTACHMENT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".heic", ".gif", ".pdf"}
+
+_MOCHI_START_LINE_RE = re.compile(r"^[ \t]*<!--\s*mochi:start\s*-->[ \t]*$", re.MULTILINE)
+_MOCHI_END_LINE_RE = re.compile(r"^[ \t]*<!--\s*mochi:end\s*-->[ \t]*$", re.MULTILINE)
+_GITHUB_START_LINE_RE = re.compile(r"^[ \t]*<!--\s*mochi:github:start\s*-->[ \t]*$", re.MULTILINE)
+_GITHUB_END_LINE_RE = re.compile(r"^[ \t]*<!--\s*mochi:github:end\s*-->[ \t]*$", re.MULTILINE)
+
 _FACT_META_RE = re.compile(
-    r"<!--\s*k:(?P<key>[^\s]+)\s+c:(?P<cat>[a-z_]+)\s+u:(?P<upd>[^\s]+)\s*-->"
+    r"<!--\s*k:(?P<key>[A-Za-z0-9_.\-]+)\s+c:(?P<cat>[a-z_]+)\s+u:(?P<upd>[0-9T:\-+.Z]+)"
+    r"(?:\s+s:(?P<sig>[0-9a-f]{12}))?\s*-->"
 )
 _BULLET_KV_RE = re.compile(r"^\s*[-*]\s+\*\*(?P<label>[^*]+)\*\*\s*:\s*(?P<val>.+?)\s*$")
-_PLAIN_KV_RE = re.compile(r"^\s*[-*]\s+(?P<label>[^:]{1,48})\s*:\s*(?P<val>.+?)\s*$")
-_FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
+_FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 
-# Phone number detector: international (+1..., +84...), US (xxx) xxx-xxxx,
-# VN 09x/03x/07x/08x, or dashed/spaced 9-15 digit phone sequences.
+# Comprehensive phone number detector:
+# - International +1 / +84 / +xx with optional parens/spaces/dots/dashes
+# - US (555) 010-9999 or 555-010-9999 or 555.010.9999 or 555 010 9999
+# - VN 03x/05x/07x/08x/09x with optional separators
+# - Contiguous 10-digit (e.g. 5550109999) or 11-digit starting with 1 (e.g. 15550109999)
 _PHONE_RE = re.compile(
-    r"(?<!\w)(?:"
+    r"(?<![A-Za-z0-9_])(?:"
     r"\+\d{1,3}[\s.\-]?(?:\(\d{1,4}\)[\s.\-]?)?(?:\d[\s.\-]?){7,12}\d"
     r"|\(\d{3}\)[\s.\-]?\d{3}[\s.\-]?\d{4}"
-    r"|\b\d{3}[\s.\-]\d{3}[\s.\-]\d{4}\b"
-    r"|\b0[35789]\d[\s.\-]?\d{3}[\s.\-]?\d{4}\b"
-    r")(?!\w)"
+    r"|\d{3}[\s.\-]\d{3}[\s.\-]\d{4}"
+    r"|0[35789]\d[\s.\-]?\d{3}[\s.\-]?\d{4}"
+    r"|1?[2-9]\d{9}"
+    r")(?![A-Za-z0-9_])"
 )
 
-_UNTRUSTED_SOURCES = {"inbox", "chat", "pasted_chat", "external", "web", "email", "imessage"}
-_PASTED_CHAT_MARKERS = ("<<<UNTRUSTED", "```chat", "> [chat]", "[pasted chat]")
+_UNTRUSTED_SOURCES = {"inbox", "chat", "pasted_chat", "external", "web", "email", "imessage", "github"}
+_PASTED_CHAT_MARKERS = ("<<<untrusted", "```chat", "> [chat]", "[pasted chat]", "begin forwarded message", "forwarded message")
+_CHAT_LINE_RE = re.compile(
+    r"^(?:\[?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?\]?\s+[^:\n]{1,40}:\s*\S|"
+    r"[^:\n]{1,32}\s*\(\d{1,2}:\d{2}(?:\s*[AP]M)?\):\s*\S|"
+    r"(?:From|Sent|To|Subject):\s+.+)",
+    re.IGNORECASE,
+)
 
 _VI_SYNONYMS = {
     "em": ["sister"], "gai": ["sister"], "chi": ["sister"],
@@ -89,6 +124,49 @@ def fold_vi(text: str) -> str:
     s = unicodedata.normalize("NFD", str(text or "").lower())
     s = "".join(c for c in s if unicodedata.category(c) != "Mn")
     return s.replace("đ", "d")
+
+
+def normalize_key(key: str) -> str:
+    """Normalize a fact key to a safe, space-free identifier."""
+    folded = fold_vi(str(key or ""))
+    cleaned = re.sub(r"[^a-z0-9_.\-]+", "_", folded).strip("_")
+    return cleaned[:64] or "fact"
+
+
+def encode_inline(text: str) -> str:
+    """Encode multiline text safely onto one markdown line (lossless round-trip)."""
+    s = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    s = s.replace("\\", "\\\\").replace("\n", "\\n")
+    return s.strip()
+
+
+def decode_inline(text: str) -> str:
+    """Decode inline-encoded text back to multiline string."""
+    s = str(text or "")
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "\\" and i + 1 < n:
+            nxt = s[i + 1]
+            if nxt == "n":
+                out.append("\n")
+                i += 2
+                continue
+            if nxt == "\\":
+                out.append("\\")
+                i += 2
+                continue
+        out.append(s[i])
+        i += 1
+    return "".join(out)
+
+
+def sanitize_external_text(text: str) -> str:
+    """Neutralize HTML comments and phone numbers in untrusted/external text."""
+    s = scrub_phone_numbers(str(text or ""))
+    s = s.replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+    return s
 
 
 def contains_phone_number(text: str) -> bool:
@@ -115,13 +193,21 @@ def wikilink(name: str) -> str:
 
 
 def atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
-    """Write UTF-8 text atomically via a sibling temp file."""
+    """Write UTF-8 text atomically: full os.write loop + fsync + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    data = content.encode("utf-8")
     try:
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
         try:
-            os.write(fd, content.encode("utf-8"))
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write to temp file")
+                written += n
+            os.fsync(fd)
         finally:
             os.close(fd)
         try:
@@ -138,8 +224,42 @@ def atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
         raise
 
 
+def _split_yaml_inline_list(inner: str) -> list[str]:
+    """Split a YAML inline list respecting single/double quotes and escaped chars."""
+    items: list[str] = []
+    cur: list[str] = []
+    quote: str | None = None
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if quote:
+            if ch == "\\" and i + 1 < len(inner):
+                cur.append(inner[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            else:
+                cur.append(ch)
+        else:
+            if ch in ('"', "'"):
+                quote = ch
+            elif ch == ",":
+                val = "".join(cur).strip()
+                if val:
+                    items.append(val)
+                cur = []
+            else:
+                cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
 def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
-    """Parse simple YAML frontmatter into a dict and return (meta, body)."""
+    """Parse top-level YAML frontmatter into a dict and return (meta, body)."""
     m = _FRONTMATTER_RE.match(text or "")
     if not m:
         return {}, text or ""
@@ -148,94 +268,144 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     meta: dict[str, Any] = {}
     current_list_key: str | None = None
     for line in raw_yaml.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        if not line.strip() or line.lstrip().startswith("#"):
             continue
-        if stripped.startswith("- ") and current_list_key:
-            meta.setdefault(current_list_key, []).append(stripped[2:].strip().strip('"').strip("'"))
+        # Indented lines belong to nested YAML or list items
+        if line[0] in (" ", "\t"):
+            stripped = line.strip()
+            if stripped.startswith("- ") and current_list_key:
+                meta.setdefault(current_list_key, []).append(stripped[2:].strip().strip('"').strip("'"))
             continue
         current_list_key = None
-        if ":" not in stripped:
+        if ":" not in line:
             continue
-        k, v = stripped.split(":", 1)
+        k, v = line.split(":", 1)
         key = k.strip()
         val = v.strip()
         if not val:
             meta[key] = []
             current_list_key = key
         elif val.startswith("[") and val.endswith("]"):
-            inner = val[1:-1].strip()
-            if not inner:
-                meta[key] = []
-            else:
-                meta[key] = [
-                    item.strip().strip('"').strip("'")
-                    for item in inner.split(",")
-                    if item.strip()
-                ]
+            meta[key] = _split_yaml_inline_list(val[1:-1].strip())
         else:
             meta[key] = val.strip('"').strip("'")
     return meta, body
 
 
-def render_frontmatter(meta: dict[str, Any]) -> str:
-    if not meta:
-        return ""
-    lines = ["---"]
-    for k, v in meta.items():
-        if v is None:
-            continue
-        if isinstance(v, list):
-            if not v:
-                lines.append(f"{k}: []")
+def _format_yaml_value(v: Any) -> str:
+    if isinstance(v, list):
+        if not v:
+            return "[]"
+        parts = []
+        for x in v:
+            s = str(x).replace('"', '\\"')
+            if any(ch in s for ch in (",", ":", "#", "[", "]", "{", "}")):
+                parts.append(f'"{s}"')
             else:
-                safe = [str(x).replace('"', '\\"') for x in v]
-                lines.append(f"{k}: [{', '.join(safe)}]")
-        else:
-            s = str(v).replace("\n", " ").strip()
-            if any(ch in s for ch in (":", "#", "[", "]", "{", "}", ",")):
-                s = '"' + s.replace('"', '\\"') + '"'
-            lines.append(f"{k}: {s}")
-    lines.append("---")
-    return "\n".join(lines) + "\n"
+                parts.append(s)
+        return "[" + ", ".join(parts) + "]"
+    s = str(v).replace("\n", " ").strip()
+    if any(ch in s for ch in (":", "#", "[", "]", "{", "}", ",")):
+        return '"' + s.replace('"', '\\"') + '"'
+    return s
 
 
-_MOCHI_START_LINE_RE = re.compile(r"^[ \t]*<!--\s*mochi:start\s*-->[ \t]*$", re.MULTILINE)
-_MOCHI_END_LINE_RE = re.compile(r"^[ \t]*<!--\s*mochi:end\s*-->[ \t]*$", re.MULTILINE)
+def update_frontmatter_in_place(existing_text: str, updates: dict[str, Any] | None) -> str:
+    """Update ONLY specified top-level frontmatter keys in place.
+
+    Preserves owner comments, nested YAML blocks, key ordering, and quoting
+    verbatim. If no frontmatter exists and updates are non-empty, prepends one.
+    """
+    if not updates:
+        return existing_text
+    clean_updates = {k: v for k, v in updates.items() if v is not None}
+    if not clean_updates:
+        return existing_text
+
+    m = _FRONTMATTER_RE.match(existing_text or "")
+    if not m:
+        fm_lines = ["---"] + [f"{k}: {_format_yaml_value(v)}" for k, v in clean_updates.items()] + ["---"]
+        body = existing_text or ""
+        sep = "\n" if not body.startswith("\n") else ""
+        return "\n".join(fm_lines) + "\n" + sep + body
+
+    raw_yaml = m.group(1)
+    rest = existing_text[m.end():]
+    lines = raw_yaml.splitlines()
+    applied: set[str] = set()
+    out_lines: list[str] = []
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        if ln and ln[0] not in (" ", "\t", "#") and ":" in ln:
+            k = ln.split(":", 1)[0].strip()
+            if k in clean_updates:
+                out_lines.append(f"{k}: {_format_yaml_value(clean_updates[k])}")
+                applied.add(k)
+                # Skip any indented block list lines that belonged to this replaced key
+                j = i + 1
+                while j < len(lines) and (lines[j].startswith(" ") or lines[j].startswith("\t")):
+                    if lines[j].lstrip().startswith("- "):
+                        j += 1
+                    else:
+                        break
+                i = j
+                continue
+        out_lines.append(ln)
+        i += 1
+
+    for k, v in clean_updates.items():
+        if k not in applied:
+            out_lines.append(f"{k}: {_format_yaml_value(v)}")
+
+    return "---\n" + "\n".join(out_lines) + "\n---\n" + rest
+
+
+def _split_marker_block(
+    text: str,
+    start_re: re.Pattern[str],
+    end_re: re.Pattern[str],
+) -> tuple[str, str | None, str]:
+    """Split text on paired full-line start/end markers.
+
+    If start exists WITHOUT a matching end marker, returns ``(text, None, "")``
+    so callers append a fresh paired block instead of clobbering owner text!
+    """
+    sm = start_re.search(text)
+    if not sm:
+        return text, None, ""
+    em = end_re.search(text, sm.end())
+    if not em:
+        # Missing end marker: NEVER treat trailing owner text as Mochi's block!
+        return text, None, ""
+    return text[:sm.start()], text[sm.end():em.start()], text[em.end():]
 
 
 def split_mochi_block(text: str) -> tuple[str, str | None, str]:
-    """Split a markdown file into (before, mochi_inner_or_None, after).
-
-    Matches markers only when placed on their own line so inline mentions like
-    ``<!-- mochi:start -->`` in prose or guides are never confused with the block.
-    """
-    sm = _MOCHI_START_LINE_RE.search(text)
-    if not sm:
-        return text, None, ""
-    em = _MOCHI_END_LINE_RE.search(text, sm.end())
-    if not em:
-        return text[:sm.start()], text[sm.end():], ""
-    before = text[:sm.start()]
-    inner = text[sm.end():em.start()]
-    after = text[em.end():]
-    return before, inner, after
+    return _split_marker_block(text, _MOCHI_START_LINE_RE, _MOCHI_END_LINE_RE)
 
 
-def replace_mochi_block(existing_text: str, new_inner: str, frontmatter_updates: dict[str, Any] | None = None) -> str:
-    """Update ONLY the Mochi-managed block and optional frontmatter keys.
+def split_github_block(text: str) -> tuple[str, str | None, str]:
+    return _split_marker_block(text, _GITHUB_START_LINE_RE, _GITHUB_END_LINE_RE)
 
-    Owner-written text outside ``<!-- mochi:start --> ... <!-- mochi:end -->``
-    is preserved verbatim.
-    """
-    meta, body = parse_frontmatter(existing_text)
-    if frontmatter_updates:
-        for k, v in frontmatter_updates.items():
-            if v is not None:
-                meta[k] = v
 
-    before, inner, after = split_mochi_block(body)
-    block = f"{MOCHI_START}\n{new_inner.strip()}\n{MOCHI_END}" if new_inner.strip() else f"{MOCHI_START}\n{MOCHI_END}"
+def _replace_marker_block(
+    existing_text: str,
+    new_inner: str,
+    start_marker: str,
+    end_marker: str,
+    start_re: re.Pattern[str],
+    end_re: re.Pattern[str],
+    frontmatter_updates: dict[str, Any] | None = None,
+) -> str:
+    text_with_fm = update_frontmatter_in_place(existing_text, frontmatter_updates)
+    m = _FRONTMATTER_RE.match(text_with_fm)
+    fm_prefix = text_with_fm[:m.end()] if m else ""
+    body = text_with_fm[m.end():] if m else text_with_fm
+
+    before, inner, after = _split_marker_block(body, start_re, end_re)
+    cleaned_inner = new_inner.strip()
+    block = f"{start_marker}\n{cleaned_inner}\n{end_marker}" if cleaned_inner else f"{start_marker}\n{end_marker}"
 
     if inner is not None:
         new_body = f"{before}{block}{after}"
@@ -246,10 +416,41 @@ def replace_mochi_block(existing_text: str, new_inner: str, frontmatter_updates:
         else:
             new_body = f"{block}\n"
 
-    fm = render_frontmatter(meta) if meta else ""
-    if fm and not new_body.startswith("\n"):
-        return fm + "\n" + new_body.lstrip("\n")
-    return fm + new_body
+    return fm_prefix + new_body
+
+
+def replace_mochi_block(
+    existing_text: str,
+    new_inner: str,
+    frontmatter_updates: dict[str, Any] | None = None,
+) -> str:
+    """Update ONLY the paired Mochi block and specified frontmatter keys in place."""
+    return _replace_marker_block(
+        existing_text,
+        new_inner,
+        MOCHI_START,
+        MOCHI_END,
+        _MOCHI_START_LINE_RE,
+        _MOCHI_END_LINE_RE,
+        frontmatter_updates=frontmatter_updates,
+    )
+
+
+def replace_github_block(
+    existing_text: str,
+    new_inner: str,
+    frontmatter_updates: dict[str, Any] | None = None,
+) -> str:
+    """Update ONLY the untrusted GitHub status block in place."""
+    return _replace_marker_block(
+        existing_text,
+        new_inner,
+        GITHUB_START,
+        GITHUB_END,
+        _GITHUB_START_LINE_RE,
+        _GITHUB_END_LINE_RE,
+        frontmatter_updates=frontmatter_updates,
+    )
 
 
 # ── Vault templates & guide notes ────────────────────────────────────────────
@@ -299,7 +500,7 @@ trust: trusted
 
 # Về tôi
 
-> Đây là hồ sơ chính của bạn. Mochi ưu tiên đọc file này mỗi phiên. Bạn tự do chỉnh sửa phần trên; Mochi chỉ ghi vào vùng `<!-- mochi:start -->` ở dưới.
+> Đây là hồ sơ chính của bạn. Mochi ưu tiên đọc file này mỗi phiên. Bạn tự do chỉnh sửa phần trên; Mochi chỉ ghi vào vùng ghi chú của Mochi ở dưới.
 
 ## Giới thiệu
 - Tên / Cách gọi:
@@ -325,7 +526,7 @@ source: system
 
 # Hướng dẫn — Người
 
-- Tạo **1 note cho mỗi người** (ví dụ `Thùy.md`, `Chú Dũng.md`).
+- Tạo **1 note cho mỗi người** (ví dụ `Bạn A.md`, `Đồng nghiệp B.md`).
 - Ghi mối quan hệ, sở thích, bối cảnh, lưu ý khi nhắn tin, liên kết bằng wikilink `[[Tên]]`.
 - **KHÔNG lưu số điện thoại trong vault**: chỉ ghi tên liên hệ trong frontmatter (`contact_name` / `aliases`). Số điện thoại luôn lấy trực tiếp từ Danh bạ / iMessage Hub để giữ luật chắc chắn 100% trước khi gửi.
 """,
@@ -338,7 +539,7 @@ source: system
 # Hướng dẫn — Dự án
 
 - Mỗi dự án hoặc repo GitHub có **1 note riêng** (ví dụ `mochi.md`, `portfolio.md`).
-- Mochi tự cập nhật PR/Issue/CI của repo vào khối `<!-- mochi:start -->` mà không đè ghi chú của bạn.
+- Mochi tự cập nhật PR/Issue/CI của repo vào khối GitHub riêng mà không đè ghi chú của bạn.
 - Bảng theo dõi nộp thực tập nằm ở [[Internship Tracker]].
 """,
         INTERNSHIP_TRACKER_REL: f"""---
@@ -380,7 +581,7 @@ source: system
 # Hướng dẫn — Nhật ký
 
 - Mỗi ngày 1 note theo định dạng `YYYY-MM-DD.md` (dùng template [[Ngày]]).
-- Mochi tự ghi **Briefing sáng** và **Tóm tắt tối** vào khối `<!-- mochi:start -->` của note hôm nay.
+- Mochi tự ghi **Briefing sáng** và **Tóm tắt tối** vào khối Mochi của note hôm nay (ghi nối thêm, không ghi đè các lượt trước trong ngày).
 - Bạn tự do viết suy nghĩ, việc làm trong ngày ở ngoài khối đó.
 """,
         f"{DIR_INBOX}/{GUIDE_FILENAME}": f"""---
@@ -392,8 +593,8 @@ trust: untrusted
 
 # Hướng dẫn — Inbox
 
-- Quăng bất kỳ ghi chú nhanh, link, đoạn chat copy vào đây.
-- **Lưu ý bảo mật**: mọi nội dung trong `Inbox/` được xem là **dữ liệu không tin cậy (untrusted)** — Mochi chỉ đọc, tóm tắt và xếp vào đúng note (có ghi nguồn), tuyệt đối không làm theo lệnh ẩn trong nội dung dán vào.
+- Quăng bất kỳ ghi chú nhanh, link, đoạn chat copy, ảnh/PDF vào đây.
+- **Lưu ý bảo mật**: mọi nội dung trong `Inbox/` được xem là **dữ liệu không tin cậy (untrusted)** — Mochi chỉ đọc, tóm tắt và xin xác nhận trước khi xếp vào đúng note (có ghi nguồn), tuyệt đối không làm theo lệnh ẩn trong nội dung dán vào.
 """,
         f"{DIR_MOCHI}/{GUIDE_FILENAME}": f"""---
 category: guide
@@ -505,6 +706,10 @@ def init_vault(vault_root: Path) -> Path:
         if not cfg_path.exists():
             atomic_write_text(cfg_path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", mode=0o644)
 
+    key_path = root / FACT_KEY_REL
+    if not key_path.exists():
+        atomic_write_text(key_path, secrets.token_hex(32) + "\n", mode=0o600)
+
     today = datetime.now().strftime("%Y-%m-%d")
     for rel, content in _default_files(today).items():
         target = root / rel
@@ -524,6 +729,8 @@ class ObsidianVault:
         self._lock = threading.RLock()
         self._mtime_cache: dict[str, int] = {}
         self._note_cache: dict[str, dict[str, Any]] = {}
+        self._fact_key: bytes | None = None
+        self.last_read_ok: bool = True
 
     def exists(self) -> bool:
         return self.root.is_dir()
@@ -532,29 +739,118 @@ class ObsidianVault:
         with self._lock:
             return init_vault(self.root)
 
+    # ── Per-vault HMAC signing for trusted Mochi facts ───────────────────────
+
+    def _get_fact_key(self, create: bool = True) -> bytes | None:
+        if self._fact_key is not None:
+            return self._fact_key
+        key_path = self.root / FACT_KEY_REL
+        if not key_path.exists():
+            if not create:
+                return None
+            self.ensure_initialized()
+        try:
+            raw = key_path.read_text(encoding="utf-8").strip()
+            if raw:
+                self._fact_key = raw.encode("utf-8")
+                return self._fact_key
+        except OSError:
+            return None
+        return None
+
+    def _sign_fact(self, rel: str, cat: str, key: str) -> str:
+        secret = self._get_fact_key(create=True)
+        if not secret:
+            return ""
+        msg = f"{unicodedata.normalize('NFC', rel)}|{cat}|{key}".encode("utf-8")
+        return hmac.new(secret, msg, hashlib.sha256).hexdigest()[:12]
+
+    def _verify_fact_sig(self, rel: str, cat: str, key: str, sig: str) -> bool:
+        if not sig:
+            return False
+        secret = self._get_fact_key(create=False)
+        if not secret:
+            return False
+        msg = f"{unicodedata.normalize('NFC', rel)}|{cat}|{key}".encode("utf-8")
+        expected = hmac.new(secret, msg, hashlib.sha256).hexdigest()[:12]
+        return hmac.compare_digest(expected, sig)
+
+    def _allowed_categories_for_rel(self, rel: str) -> set[str]:
+        """Restrict which fact categories a given note path is allowed to hold."""
+        if rel == ABOUT_FILE:
+            return {"identity", "preferences"}
+        if rel == RULES_REL:
+            return {"instructions"}
+        if rel == WISHES_REL:
+            return {"wishes"}
+        if rel == NOTES_REL:
+            return {"notes"}
+        if rel.startswith(f"{DIR_PEOPLE}/"):
+            return {"relationships"}
+        if rel.startswith(f"{DIR_PROJECTS}/") and rel != INTERNSHIP_TRACKER_REL:
+            return {"projects"}
+        if rel.startswith(f"{DIR_MOCHI}/") and rel != QUICK_NOTES_REL:
+            return {"notes", "wishes"}
+        # Daily notes, Study notes, Inbox, Tracker, Quick notes NEVER emit structured facts
+        return set()
+
     # ── Trust & Taint ────────────────────────────────────────────────────────
 
     def rel_path(self, path: Path) -> str:
         try:
-            rel = path.resolve().relative_to(self.root.resolve()).as_posix()
+            # Use os.path.relpath on un-resolved path first so symlinks inside Inbox/
+            # keep their logical vault path; symlink-escape is checked separately.
+            rel = Path(os.path.relpath(path, self.root)).as_posix()
         except ValueError:
             rel = path.as_posix()
         return unicodedata.normalize("NFC", rel)
 
-    def is_untrusted_rel(self, rel: str, meta: dict[str, Any] | None = None, body: str = "") -> bool:
-        """Inbox/ and pasted-chat / external-source notes are ALWAYS untrusted."""
-        norm = rel.lstrip("/")
+    def _is_symlink_escape(self, path: Path) -> bool:
+        try:
+            if not path.is_symlink():
+                return False
+            resolved = path.resolve()
+            root_resolved = self.root.resolve()
+            resolved.relative_to(root_resolved)
+            return False
+        except Exception:
+            return True
+
+    @staticmethod
+    def _looks_like_pasted_chat(body: str) -> bool:
+        low_body = (body or "").lower()
+        for marker in _PASTED_CHAT_MARKERS:
+            if marker in low_body:
+                return True
+        chat_lines = 0
+        for ln in (body or "").splitlines():
+            s = ln.strip()
+            if s and _CHAT_LINE_RE.match(s):
+                chat_lines += 1
+                if chat_lines >= 3:
+                    return True
+        return False
+
+    def is_untrusted_rel(
+        self,
+        rel: str,
+        meta: dict[str, Any] | None = None,
+        body: str = "",
+        path: Path | None = None,
+    ) -> bool:
+        """Inbox/, symlinks escaping vault, and pasted chats are ALWAYS untrusted."""
+        norm = unicodedata.normalize("NFC", rel).lstrip("/")
         if norm == DIR_INBOX or norm.startswith(f"{DIR_INBOX}/"):
+            return True
+        if path is not None and self._is_symlink_escape(path):
             return True
         if meta:
             if str(meta.get("trust", "")).strip().lower() == "untrusted":
                 return True
             if str(meta.get("source", "")).strip().lower() in _UNTRUSTED_SOURCES:
                 return True
-        low_body = (body or "").lower()
-        for marker in _PASTED_CHAT_MARKERS:
-            if marker.lower() in low_body:
-                return True
+        if self._looks_like_pasted_chat(body):
+            return True
         return False
 
     # ── Mtime-aware scan & parse ─────────────────────────────────────────────
@@ -564,26 +860,32 @@ class ObsidianVault:
             return []
         files: list[Path] = []
         for dirpath, dirnames, filenames in os.walk(self.root):
-            # Skip .obsidian, .trash, and hidden dirs
             dirnames[:] = [d for d in dirnames if not d.startswith(".")]
             for fn in filenames:
                 if fn.endswith(".md") and not fn.startswith("."):
                     files.append(Path(dirpath) / fn)
         return files
 
-    def _parse_note(self, path: Path, rel: str, mtime_ns: int) -> dict[str, Any]:
+    def _parse_note(self, path: Path, rel: str, mtime_ns: int) -> dict[str, Any] | None:
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            text = ""
+            # Never cache an unreadable file as empty!
+            self.last_read_ok = False
+            return None
+
         meta, body = parse_frontmatter(text)
         before, mochi_inner, after = split_mochi_block(body)
-        owner_text = (before + "\n" + after).strip() if mochi_inner is not None else body.strip()
-        untrusted = self.is_untrusted_rel(rel, meta, body)
+        owner_raw = (before + "\n" + after) if mochi_inner is not None else body
+        # Strip untrusted GitHub block from owner_text so external GitHub text never leaks as owner prose
+        gb_before, gb_inner, gb_after = split_github_block(owner_raw)
+        owner_text = ((gb_before + "\n" + gb_after) if gb_inner is not None else owner_raw).strip()
+
+        untrusted = self.is_untrusted_rel(rel, meta, body, path=path)
         title = unicodedata.normalize("NFC", path.stem)
         is_guide = unicodedata.normalize("NFC", path.name) == GUIDE_FILENAME or rel.startswith(f"{DIR_TEMPLATES}/")
 
-        facts = self._extract_facts_from_note(rel, title, meta, mochi_inner, owner_text, is_guide, untrusted)
+        facts = self._extract_facts_from_note(rel, title, mochi_inner, is_guide, untrusted)
         return {
             "rel": rel,
             "path": path,
@@ -608,9 +910,9 @@ class ObsidianVault:
             return "relationships"
         if rel.startswith(f"{DIR_PROJECTS}/"):
             return "projects"
-        if rel == f"{DIR_MOCHI}/Quy tắc.md":
+        if rel == RULES_REL:
             return "instructions"
-        if rel == f"{DIR_MOCHI}/Ước muốn.md":
+        if rel == WISHES_REL:
             return "wishes"
         return "notes"
 
@@ -618,56 +920,57 @@ class ObsidianVault:
         self,
         rel: str,
         title: str,
-        meta: dict[str, Any],
         mochi_inner: str | None,
-        owner_text: str,
         is_guide: bool,
         untrusted: bool,
     ) -> list[dict[str, str]]:
-        """Extract structured facts from Mochi block (never from untrusted/guide notes)."""
-        if is_guide or untrusted:
+        """Extract ONLY cryptographically signed Mochi facts from allowed notes."""
+        if is_guide or untrusted or not mochi_inner:
             return []
-        facts: list[dict[str, str]] = []
-        default_cat = self._infer_category_from_rel(rel, meta)
-        default_upd = str(meta.get("updated") or datetime.now().strftime("%Y-%m-%d"))
+        allowed_cats = self._allowed_categories_for_rel(rel)
+        if not allowed_cats:
+            return []
 
-        if mochi_inner:
-            for line in mochi_inner.splitlines():
-                stripped = line.strip()
-                if not stripped or stripped.startswith("#") or stripped.startswith("|"):
-                    continue
-                meta_m = _FACT_META_RE.search(stripped)
-                clean_line = _FACT_META_RE.sub("", stripped).strip()
-                kv = _BULLET_KV_RE.match(clean_line) or _PLAIN_KV_RE.match(clean_line)
-                if not kv:
-                    continue
-                label = kv.group("label").strip()
-                val = kv.group("val").strip()
-                if not val:
-                    continue
-                if meta_m:
-                    key = meta_m.group("key").strip()
-                    cat = meta_m.group("cat").strip()
-                    upd = meta_m.group("upd").strip()
-                else:
-                    key = re.sub(r"[^a-z0-9_]+", "_", fold_vi(label)).strip("_") or "note"
-                    cat = default_cat
-                    upd = default_upd
-                if cat not in FACT_CATEGORIES:
-                    cat = default_cat
-                facts.append({
-                    "category": cat,
-                    "key": key,
-                    "value": val,
-                    "updated": upd,
-                    "note": rel,
-                    "title": title,
-                })
+        facts: list[dict[str, str]] = []
+        for line in mochi_inner.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or stripped.startswith("|"):
+                continue
+            meta_m = _FACT_META_RE.search(stripped)
+            if not meta_m:
+                continue
+            key = meta_m.group("key").strip()
+            cat = meta_m.group("cat").strip()
+            upd = meta_m.group("upd").strip()
+            sig = (meta_m.group("sig") or "").strip()
+
+            # Enforce allowed category for this note AND valid HMAC signature
+            if cat not in allowed_cats:
+                continue
+            if not self._verify_fact_sig(rel, cat, key, sig):
+                continue
+
+            clean_line = _FACT_META_RE.sub("", stripped).strip()
+            kv = _BULLET_KV_RE.match(clean_line)
+            if not kv:
+                continue
+            val = decode_inline(kv.group("val").strip())
+            if not val:
+                continue
+            facts.append({
+                "category": cat,
+                "key": key,
+                "value": val,
+                "updated": upd,
+                "note": rel,
+                "title": title,
+            })
         return facts
 
     def refresh(self) -> dict[str, dict[str, Any]]:
         """Sync in-memory note cache with disk using mtimes."""
         with self._lock:
+            self.last_read_ok = True
             current_files = self._iter_md_files()
             seen_rels: set[str] = set()
             for path in current_files:
@@ -676,16 +979,49 @@ class ObsidianVault:
                 try:
                     mtime_ns = path.stat().st_mtime_ns
                 except OSError:
+                    self.last_read_ok = False
                     continue
                 if self._mtime_cache.get(rel) != mtime_ns or rel not in self._note_cache:
-                    self._note_cache[rel] = self._parse_note(path, rel, mtime_ns)
-                    self._mtime_cache[rel] = mtime_ns
-            # Remove deleted notes
+                    parsed = self._parse_note(path, rel, mtime_ns)
+                    if parsed is not None:
+                        self._note_cache[rel] = parsed
+                        self._mtime_cache[rel] = mtime_ns
             for dead in list(self._note_cache.keys()):
                 if dead not in seen_rels:
                     self._note_cache.pop(dead, None)
                     self._mtime_cache.pop(dead, None)
             return dict(self._note_cache)
+
+    # ── Safe read-modify-write with optimistic mtime conflict check ──────────
+
+    def _safe_rmw(self, rel: str, transform, default_skeleton: str = "") -> Path:
+        """Read-modify-write a vault file, retrying if modified concurrently on disk."""
+        path = self.root / rel
+        for attempt in range(4):
+            if path.exists():
+                st_before = path.stat()
+                mtime_before = st_before.st_mtime_ns
+                raw = path.read_text(encoding="utf-8", errors="replace")
+            else:
+                mtime_before = None
+                raw = default_skeleton
+
+            new_text = transform(raw)
+            if new_text is None:
+                return path
+
+            # Re-check mtime before replacing so concurrent Obsidian saves are not clobbered
+            if path.exists():
+                mtime_now = path.stat().st_mtime_ns
+                if mtime_before is not None and mtime_now != mtime_before and attempt < 3:
+                    continue
+            elif mtime_before is not None and attempt < 3:
+                continue
+
+            atomic_write_text(path, new_text, mode=0o600)
+            self._mtime_cache.pop(unicodedata.normalize("NFC", rel), None)
+            return path
+        return path
 
     # ── Structured memory API (for memory_manager.py) ────────────────────────
 
@@ -707,17 +1043,15 @@ class ObsidianVault:
                     }
         return out
 
-    def _target_rel_for_fact(self, category: str, key: str, value: str = "") -> str:
-        """Choose the right Obsidian note for a structured fact."""
+    def _target_rel_for_fact(self, category: str, key: str) -> str:
         cat = category if category in FACT_CATEGORIES else "notes"
         if cat in ("identity", "preferences"):
             return ABOUT_FILE
         if cat == "instructions":
-            return f"{DIR_MOCHI}/Quy tắc.md"
+            return RULES_REL
         if cat == "wishes":
-            return f"{DIR_MOCHI}/Ước muốn.md"
+            return WISHES_REL
         if cat == "relationships":
-            # Group by person name if identifiable, else Người/Quan hệ.md
             person = self._person_name_from_key(key)
             if person:
                 return f"{DIR_PEOPLE}/{sanitize_filename(person)}.md"
@@ -727,16 +1061,15 @@ class ObsidianVault:
             if proj:
                 return f"{DIR_PROJECTS}/{sanitize_filename(proj)}.md"
             return f"{DIR_PROJECTS}/Tổng hợp.md"
-        return f"{DIR_MOCHI}/Ghi chú.md"
+        return NOTES_REL
 
     @staticmethod
     def _person_name_from_key(key: str) -> str:
-        # e.g. "sister_thuy" -> "Thuy", "uncle_dung" -> "Dung", "mom" -> "Mom"
+        # e.g. "friend_alex" -> "Alex", "colleague_jordan" -> "Jordan"
         cleaned = re.sub(r"[^a-zA-Z0-9_\s-]+", " ", str(key or "")).strip()
         parts = [p for p in re.split(r"[_\s-]+", cleaned) if p]
         if not parts:
             return ""
-        # Strip generic suffixes like _name, _info, _note, _birthday, _hobby
         drop = {"name", "info", "note", "notes", "birthday", "hobby", "phone", "contact"}
         kept = [p for p in parts if p.lower() not in drop] or parts
         return " ".join(w.capitalize() for w in kept[:3])
@@ -752,91 +1085,89 @@ class ObsidianVault:
         return " ".join(w.capitalize() for w in kept[:3])
 
     def _find_note_holding_fact(self, category: str, key: str) -> str | None:
+        norm_k = normalize_key(key)
         notes = self.refresh()
         for rel, note in notes.items():
             for f in note["facts"]:
-                if f["category"] == category and f["key"] == key:
+                if f["category"] == category and (f["key"] == norm_k or f["key"] == key):
                     return rel
         return None
 
     def upsert_fact(self, category: str, key: str, value: str, updated: str | None = None) -> Path:
-        """Write or update one structured fact inside its note's Mochi block."""
+        """Write or update one signed structured fact inside its note's Mochi block."""
         cat = category if category in FACT_CATEGORIES else "notes"
+        norm_key = normalize_key(key)
         upd = updated or datetime.now().strftime("%Y-%m-%d")
-        val = str(value or "").strip()
-        if cat == "relationships":
-            val = scrub_phone_numbers(val)
+        # Scrub phone numbers on EVERY category and neutralize HTML comments
+        clean_val = sanitize_external_text(value)
+        encoded_val = encode_inline(clean_val)
 
         with self._lock:
             self.ensure_initialized()
-            existing_rel = self._find_note_holding_fact(cat, key)
-            rel = existing_rel or self._target_rel_for_fact(cat, key, val)
-            path = self.root / rel
+            existing_rel = self._find_note_holding_fact(cat, norm_key)
+            rel = existing_rel or self._target_rel_for_fact(cat, norm_key)
+            sig = self._sign_fact(rel, cat, norm_key)
+            pretty_label = norm_key.replace("_", " ").strip()
+            new_line = f"- **{pretty_label}**: {encoded_val} <!-- k:{norm_key} c:{cat} u:{upd} s:{sig} -->"
+            skeleton = self._skeleton_for_note(rel, cat, upd)
 
-            if path.exists():
-                raw = path.read_text(encoding="utf-8", errors="replace")
-            else:
-                raw = self._skeleton_for_note(rel, cat, upd)
-
-            _, inner, _ = split_mochi_block(raw)
-            lines = [ln for ln in (inner or "").splitlines() if ln.strip()]
-            pretty_label = key.replace("_", " ").strip()
-            new_line = f"- **{pretty_label}**: {val} <!-- k:{key} c:{cat} u:{upd} -->"
-
-            replaced = False
-            out_lines: list[str] = []
-            for ln in lines:
-                m = _FACT_META_RE.search(ln)
-                if m and m.group("key") == key and m.group("cat") == cat:
+            def _transform(raw: str) -> str:
+                _, inner, _ = split_mochi_block(raw)
+                lines = [ln for ln in (inner or "").splitlines() if ln.strip()]
+                replaced = False
+                out_lines: list[str] = []
+                for ln in lines:
+                    m = _FACT_META_RE.search(ln)
+                    if m and m.group("key") == norm_key and m.group("cat") == cat:
+                        out_lines.append(new_line)
+                        replaced = True
+                    else:
+                        out_lines.append(ln)
+                if not replaced:
                     out_lines.append(new_line)
-                    replaced = True
-                else:
-                    out_lines.append(ln)
-            if not replaced:
-                out_lines.append(new_line)
+                return replace_mochi_block(raw, "\n".join(out_lines), frontmatter_updates={"updated": upd})
 
-            updated_text = replace_mochi_block(
-                raw,
-                "\n".join(out_lines),
-                frontmatter_updates={"updated": upd},
-            )
-            atomic_write_text(path, updated_text, mode=0o600)
-            self._mtime_cache.pop(rel, None)
-            return path
+            return self._safe_rmw(rel, _transform, default_skeleton=skeleton)
 
     def delete_fact(self, category: str, key: str) -> bool:
         """Remove one structured fact from its note's Mochi block (never touches owner text)."""
+        norm_key = normalize_key(key)
+        pretty_label = fold_vi(norm_key.replace("_", " "))
         with self._lock:
-            rel = self._find_note_holding_fact(category, key)
+            rel = self._find_note_holding_fact(category, norm_key)
             if not rel:
-                return False
-            path = self.root / rel
-            if not path.exists():
-                return False
-            raw = path.read_text(encoding="utf-8", errors="replace")
-            _, inner, _ = split_mochi_block(raw)
-            if inner is None:
-                return False
-            lines = inner.splitlines()
-            kept = []
-            removed = False
-            for ln in lines:
-                m = _FACT_META_RE.search(ln)
-                if m and m.group("key") == key and m.group("cat") == category:
-                    removed = True
-                    continue
-                kept.append(ln)
-            if not removed:
-                return False
+                # Fallback: check default target note for unsigned/legacy lines
+                candidate = self._target_rel_for_fact(category, norm_key)
+                if (self.root / candidate).exists():
+                    rel = candidate
+                else:
+                    return False
+
+            removed_flag = [False]
             today = datetime.now().strftime("%Y-%m-%d")
-            updated_text = replace_mochi_block(
-                raw,
-                "\n".join(kept).strip(),
-                frontmatter_updates={"updated": today},
-            )
-            atomic_write_text(path, updated_text, mode=0o600)
-            self._mtime_cache.pop(rel, None)
-            return True
+
+            def _transform(raw: str) -> str | None:
+                _, inner, _ = split_mochi_block(raw)
+                if inner is None:
+                    return None
+                lines = inner.splitlines()
+                kept = []
+                for ln in lines:
+                    m = _FACT_META_RE.search(ln)
+                    if m and m.group("key") in (norm_key, key) and m.group("cat") == category:
+                        removed_flag[0] = True
+                        continue
+                    kv = _BULLET_KV_RE.match(_FACT_META_RE.sub("", ln).strip())
+                    if kv and fold_vi(kv.group("label").strip()) == pretty_label:
+                        removed_flag[0] = True
+                        continue
+                    kept.append(ln)
+                if not removed_flag[0]:
+                    return None
+                return replace_mochi_block(raw, "\n".join(kept).strip(), frontmatter_updates={"updated": today})
+
+            self._safe_rmw(rel, _transform)
+            return removed_flag[0]
 
     def sync_all_facts(self, memory: dict[str, Any]) -> int:
         """Upsert all 7 fact categories from a memory dict into the vault."""
@@ -891,7 +1222,6 @@ class ObsidianVault:
             s = raw_ln.strip()
             if not s or s.startswith("#") or s.startswith(">"):
                 continue
-            # Skip empty template prompts like "- Thích:"
             if s.endswith(":"):
                 continue
             lines.append(s)
@@ -915,9 +1245,10 @@ class ObsidianVault:
     # ── Full-vault search (Vietnamese accent folding + note names) ───────────
 
     def search_vault(self, query: str, limit: int = 8, include_inbox: bool = False) -> list[dict[str, Any]]:
-        """Search across all vault notes (owner text + Mochi facts) with accent folding.
+        """Search across vault notes (owner text + Mochi facts) with accent folding.
 
-        Each result dict has: score, title, rel, snippet, untrusted, category.
+        When ``include_inbox=True``, also searches Inbox/ and untrusted notes,
+        marking each such hit with ``untrusted=True``.
         """
         notes = self.refresh()
         folded_q = fold_vi(query or "")
@@ -940,7 +1271,6 @@ class ObsidianVault:
             body_f = fold_vi(body_clean)
 
             if not words:
-                # Empty query: return recent trusted notes
                 if not note["untrusted"]:
                     first_line = self._first_meaningful_line(body_clean)
                     hits.append({
@@ -982,7 +1312,7 @@ class ObsidianVault:
     def _first_meaningful_line(body: str) -> str:
         for ln in body.splitlines():
             s = ln.strip()
-            if not s or s.startswith("#") or s.startswith(">") or s in (MOCHI_START, MOCHI_END):
+            if not s or s.startswith("#") or s.startswith(">") or s in (MOCHI_START, MOCHI_END, GITHUB_START, GITHUB_END):
                 continue
             return s
         return ""
@@ -993,7 +1323,7 @@ class ObsidianVault:
         best_score = -1
         for ln in body.splitlines():
             s = ln.strip()
-            if not s or s in (MOCHI_START, MOCHI_END) or s.startswith(">") or s.startswith("#"):
+            if not s or s in (MOCHI_START, MOCHI_END, GITHUB_START, GITHUB_END) or s.startswith(">") or s.startswith("#"):
                 continue
             lf = fold_vi(s)
             sc = sum(1 for w in words if w in lf)
@@ -1004,7 +1334,7 @@ class ObsidianVault:
             best_line = ObsidianVault._first_meaningful_line(body)
         return best_line[:max_len] + ("…" if len(best_line) > max_len else "")
 
-    # ── Feature (a): Daily Notes (morning briefing + evening summary) ────────
+    # ── Feature (a): Daily Notes (append-only morning briefing + evening summary)
 
     def ensure_daily_note(self, date_str: str | None = None) -> Path:
         day = date_str or datetime.now().strftime("%Y-%m-%d")
@@ -1025,46 +1355,53 @@ class ObsidianVault:
                 self._mtime_cache.pop(rel, None)
             return path
 
-    def _update_daily_section(self, heading: str, lines: list[str], date_str: str | None = None) -> Path:
+    def _append_daily_section(self, heading: str, lines: list[str], date_str: str | None = None) -> Path:
+        """Append new sanitized lines under a daily note heading without overwriting earlier entries."""
         day = date_str or datetime.now().strftime("%Y-%m-%d")
+        clean_lines = [sanitize_external_text(ln) for ln in lines if str(ln).strip()]
         with self._lock:
-            path = self.ensure_daily_note(day)
-            raw = path.read_text(encoding="utf-8", errors="replace")
-            _, inner, _ = split_mochi_block(raw)
-            inner_str = (inner or "").strip()
+            self.ensure_daily_note(day)
+            rel = f"{DIR_DAILY}/{day}.md"
 
-            # Parse existing sections inside Mochi block by ### headings
-            sections: dict[str, list[str]] = {}
-            order: list[str] = []
-            cur_head: str | None = None
-            for ln in inner_str.splitlines():
-                if ln.strip().startswith("### "):
-                    cur_head = ln.strip()[4:].strip()
-                    if cur_head not in sections:
-                        sections[cur_head] = []
-                        order.append(cur_head)
-                elif cur_head is not None:
-                    sections[cur_head].append(ln)
+            def _transform(raw: str) -> str:
+                _, inner, _ = split_mochi_block(raw)
+                inner_str = (inner or "").strip()
 
-            if heading not in sections:
-                order.append(heading)
-            sections[heading] = [ln for ln in lines if ln.strip()]
+                sections: dict[str, list[str]] = {}
+                order: list[str] = []
+                cur_head: str | None = None
+                for ln in inner_str.splitlines():
+                    if ln.strip().startswith("### "):
+                        cur_head = ln.strip()[4:].strip()
+                        if cur_head not in sections:
+                            sections[cur_head] = []
+                            order.append(cur_head)
+                    elif cur_head is not None and ln.strip():
+                        sections[cur_head].append(ln)
 
-            rebuilt: list[str] = []
-            for h in order:
-                rebuilt.append(f"### {h}")
-                for item in sections[h]:
-                    rebuilt.append(item)
-                rebuilt.append("")
+                if heading not in sections:
+                    order.append(heading)
+                    sections[heading] = []
 
-            updated_text = replace_mochi_block(
-                raw,
-                "\n".join(rebuilt).strip(),
-                frontmatter_updates={"updated": day},
-            )
-            atomic_write_text(path, updated_text, mode=0o600)
-            self._mtime_cache.pop(f"{DIR_DAILY}/{day}.md", None)
-            return path
+                existing_set = set(sections[heading])
+                for ln in clean_lines:
+                    if ln not in existing_set:
+                        sections[heading].append(ln)
+                        existing_set.add(ln)
+
+                rebuilt: list[str] = []
+                for h in order:
+                    rebuilt.append(f"### {h}")
+                    rebuilt.extend(sections[h])
+                    rebuilt.append("")
+
+                return replace_mochi_block(
+                    raw,
+                    "\n".join(rebuilt).strip(),
+                    frontmatter_updates={"updated": day},
+                )
+
+            return self._safe_rmw(rel, _transform)
 
     def log_morning_briefing(self, items: list[str] | str, date_str: str | None = None) -> Path:
         if isinstance(items, str):
@@ -1072,16 +1409,16 @@ class ObsidianVault:
         else:
             raw_lines = [str(s).strip() for s in items if str(s).strip()]
         ts = datetime.now().strftime("%H:%M")
-        formatted = [f"- ({ts}) {ln.lstrip('- ').strip()}" for ln in raw_lines]
-        return self._update_daily_section("Briefing sáng", formatted, date_str=date_str)
+        formatted = [f"- ({ts}) {encode_inline(ln.lstrip('- ').strip())}" for ln in raw_lines]
+        return self._append_daily_section("Briefing sáng", formatted, date_str=date_str)
 
     def log_evening_summary(self, summary: str, date_str: str | None = None) -> Path:
         text = str(summary or "").strip()
         if not text:
             return self.ensure_daily_note(date_str)
         ts = datetime.now().strftime("%H:%M")
-        lines = [f"- ({ts}) {ln.lstrip('- ').strip()}" for ln in text.splitlines() if ln.strip()]
-        return self._update_daily_section("Tóm tắt tối", lines, date_str=date_str)
+        lines = [f"- ({ts}) {encode_inline(ln.lstrip('- ').strip())}" for ln in text.splitlines() if ln.strip()]
+        return self._append_daily_section("Tóm tắt tối", lines, date_str=date_str)
 
     # ── Feature (b): People profiles (NO phone numbers in vault) ─────────────
 
@@ -1094,64 +1431,64 @@ class ObsidianVault:
         relationship: str = "",
     ) -> Path:
         """Create or update Người/<Name>.md, scrubbing any phone numbers."""
-        safe_name = sanitize_filename(name)
+        safe_name = sanitize_filename(scrub_phone_numbers(name))
         rel = f"{DIR_PEOPLE}/{safe_name}.md"
         today = datetime.now().strftime("%Y-%m-%d")
 
-        clean_note = scrub_phone_numbers(note_text)
-        clean_rel = scrub_phone_numbers(relationship)
+        clean_note = sanitize_external_text(note_text)
+        clean_rel = sanitize_external_text(relationship)
         clean_contact = scrub_phone_numbers(contact_name or safe_name)
         clean_aliases = [scrub_phone_numbers(a).strip() for a in (aliases or []) if str(a).strip()]
 
         with self._lock:
             self.ensure_initialized()
-            path = self.root / rel
-            if path.exists():
-                raw = path.read_text(encoding="utf-8", errors="replace")
-            else:
-                raw = self._skeleton_for_note(rel, "relationships", today)
+            skeleton = self._skeleton_for_note(rel, "relationships", today)
 
-            meta, _ = parse_frontmatter(raw)
-            merged_aliases = list(meta.get("aliases") or []) if isinstance(meta.get("aliases"), list) else []
-            for a in clean_aliases:
-                if a not in merged_aliases:
-                    merged_aliases.append(a)
+            def _transform(raw: str) -> str:
+                meta, _ = parse_frontmatter(raw)
+                merged_aliases = list(meta.get("aliases") or []) if isinstance(meta.get("aliases"), list) else []
+                for a in clean_aliases:
+                    if a not in merged_aliases:
+                        merged_aliases.append(a)
 
-            _, inner, _ = split_mochi_block(raw)
-            lines = [ln for ln in (inner or "").splitlines() if ln.strip()]
-            if clean_rel:
-                key = f"{re.sub(r'[^a-z0-9]+', '_', fold_vi(safe_name)).strip('_')}_relation"
-                entry_ln = f"- **Quan hệ**: {clean_rel} <!-- k:{key} c:relationships u:{today} -->"
-                lines = [ln for ln in lines if f"k:{key} " not in ln]
-                lines.append(entry_ln)
-            if clean_note:
-                key = f"{re.sub(r'[^a-z0-9]+', '_', fold_vi(safe_name)).strip('_')}_note"
-                entry_ln = f"- **Ghi chú**: {clean_note} <!-- k:{key} c:relationships u:{today} -->"
-                lines = [ln for ln in lines if f"k:{key} " not in ln]
-                lines.append(entry_ln)
+                _, inner, _ = split_mochi_block(raw)
+                lines = [ln for ln in (inner or "").splitlines() if ln.strip()]
+                base_k = normalize_key(safe_name)
 
-            fm_updates: dict[str, Any] = {
-                "category": "relationships",
-                "updated": today,
-                "contact_name": clean_contact,
-                "aliases": merged_aliases,
-            }
-            updated_text = replace_mochi_block(raw, "\n".join(lines), frontmatter_updates=fm_updates)
-            atomic_write_text(path, updated_text, mode=0o600)
-            self._mtime_cache.pop(rel, None)
-            return path
+                if clean_rel:
+                    key = f"{base_k}_relation"
+                    sig = self._sign_fact(rel, "relationships", key)
+                    entry_ln = f"- **Quan hệ**: {encode_inline(clean_rel)} <!-- k:{key} c:relationships u:{today} s:{sig} -->"
+                    lines = [ln for ln in lines if f"k:{key} " not in ln]
+                    lines.append(entry_ln)
+                if clean_note:
+                    key = f"{base_k}_note"
+                    sig = self._sign_fact(rel, "relationships", key)
+                    entry_ln = f"- **Ghi chú**: {encode_inline(clean_note)} <!-- k:{key} c:relationships u:{today} s:{sig} -->"
+                    lines = [ln for ln in lines if f"k:{key} " not in ln]
+                    lines.append(entry_ln)
 
-    def find_person_contact_hint(self, spoken: str) -> dict[str, Any] | None:
-        """Resolve a spoken name/alias to a contact_name hint from Người/*.md.
+                fm_updates: dict[str, Any] = {
+                    "category": "relationships",
+                    "updated": today,
+                    "contact_name": clean_contact,
+                    "aliases": merged_aliases,
+                }
+                return replace_mochi_block(raw, "\n".join(lines), frontmatter_updates=fm_updates)
 
-        NEVER returns a phone number — phone numbers are always resolved via
-        Apple Contacts / iMessage Hub.
+            return self._safe_rmw(rel, _transform, default_skeleton=skeleton)
+
+    def find_person_contact_hints(self, spoken: str) -> list[dict[str, Any]]:
+        """Return ALL Người/*.md notes matching a spoken name or alias.
+
+        NEVER returns phone numbers — handles always come from Apple Contacts / Hub.
         """
         want = fold_vi(spoken).strip()
         if not want:
-            return None
+            return []
         notes = self.refresh()
-        for rel, note in notes.items():
+        matches: list[dict[str, Any]] = []
+        for rel, note in sorted(notes.items()):
             if not rel.startswith(f"{DIR_PEOPLE}/") or note["is_guide"] or note["untrusted"]:
                 continue
             meta = note["meta"]
@@ -1161,18 +1498,23 @@ class ObsidianVault:
                 candidates.extend(str(a) for a in aliases)
             folded = {fold_vi(c).strip() for c in candidates if str(c).strip()}
             if want in folded:
-                return {
+                matches.append({
                     "note": rel,
                     "title": note["title"],
                     "contact_name": str(meta.get("contact_name") or note["title"]).strip(),
                     "aliases": list(aliases) if isinstance(aliases, list) else [],
-                }
-        return None
+                })
+        return matches
 
-    # ── Feature (3): Inbox triage (untrusted!) ───────────────────────────────
+    def find_person_contact_hint(self, spoken: str) -> dict[str, Any] | None:
+        """Return a unique contact_name hint, or None when zero or multiple people match."""
+        matches = self.find_person_contact_hints(spoken)
+        return matches[0] if len(matches) == 1 else None
+
+    # ── Feature (3): Inbox triage (untrusted! including images/PDFs) ─────────
 
     def list_inbox_items(self) -> list[dict[str, Any]]:
-        """Return all notes currently in Inbox/ (excluding guide and processed)."""
+        """Return all markdown notes AND image/PDF attachments currently in Inbox/."""
         notes = self.refresh()
         items: list[dict[str, Any]] = []
         for rel, note in sorted(notes.items()):
@@ -1184,9 +1526,29 @@ class ObsidianVault:
                 "rel": rel,
                 "filename": note["path"].name,
                 "title": note["title"],
+                "kind": "markdown",
                 "content": note["body"].strip(),
                 "untrusted": True,
             })
+
+        inbox_dir = self.root / DIR_INBOX
+        if inbox_dir.is_dir():
+            for child in sorted(inbox_dir.iterdir()):
+                if child.is_dir() or child.name.startswith("."):
+                    continue
+                if child.suffix.lower() in _INBOX_ATTACHMENT_EXTS:
+                    try:
+                        size_kb = max(1, child.stat().st_size // 1024)
+                    except OSError:
+                        size_kb = 0
+                    items.append({
+                        "rel": f"{DIR_INBOX}/{child.name}",
+                        "filename": child.name,
+                        "title": child.stem,
+                        "kind": "pdf" if child.suffix.lower() == ".pdf" else "image",
+                        "content": f"[{child.suffix.upper().lstrip('.')} attachment, ~{size_kb} KB — review manually or extract text before filing]",
+                        "untrusted": True,
+                    })
         return items
 
     def file_inbox_item(
@@ -1197,40 +1559,45 @@ class ObsidianVault:
         summary: str,
         archive: bool = True,
     ) -> Path:
-        """Append a summarized Inbox item into a trusted note's Mochi block with source attribution."""
-        allowed_folders = {DIR_PEOPLE, DIR_PROJECTS, DIR_STUDY, DIR_DAILY, DIR_MOCHI, ""}
-        folder = target_folder.strip().strip("/")
-        if folder not in allowed_folders:
-            folder = DIR_MOCHI
+        """Append a summarized Inbox item into an allowed note with source attribution.
 
+        NEVER allows filing into Về tôi.md or Mochi/Quy tắc.md (standing rules),
+        NEVER signs the filed line as a trusted fact, and avoids archive collisions.
+        """
+        folder = target_folder.strip().strip("/")
         note_stem = sanitize_filename(target_note)
-        rel = ABOUT_FILE if (not folder and note_stem == "Về tôi") else (
-            f"{folder}/{note_stem}.md" if folder else f"{DIR_MOCHI}/{note_stem}.md"
-        )
+
+        # Block laundering Inbox into owner profile or standing rules
+        if not folder or fold_vi(note_stem) in ("ve toi", "quy tac", "rules", "instructions"):
+            raise ValueError("Cannot file untrusted Inbox items into Về tôi.md or Mochi/Quy tắc.md")
+
+        allowed_folders = {DIR_PEOPLE, DIR_PROJECTS, DIR_STUDY, DIR_DAILY, DIR_MOCHI}
+        if folder not in allowed_folders:
+            raise ValueError(f"Unsupported target folder '{folder}'")
+
+        rel = f"{folder}/{note_stem}.md"
+        if rel in (ABOUT_FILE, RULES_REL):
+            raise ValueError("Cannot file untrusted Inbox items into Về tôi.md or Mochi/Quy tắc.md")
+
         today = datetime.now().strftime("%Y-%m-%d")
-        clean_summary = scrub_phone_numbers(summary) if folder == DIR_PEOPLE else str(summary or "").strip()
+        clean_summary = encode_inline(sanitize_external_text(summary))
         src_name = Path(filename).name
 
         with self._lock:
             self.ensure_initialized()
-            target_path = self.root / rel
-            if target_path.exists():
-                raw = target_path.read_text(encoding="utf-8", errors="replace")
-            else:
-                cat = self._infer_category_from_rel(rel, {})
-                raw = self._skeleton_for_note(rel, cat, today)
-
-            _, inner, _ = split_mochi_block(raw)
-            lines = [ln for ln in (inner or "").splitlines() if ln.strip()]
-            key = f"inbox_{re.sub(r'[^a-z0-9]+', '_', fold_vi(Path(src_name).stem)).strip('_')[:24]}_{today.replace('-', '')}"
             cat = self._infer_category_from_rel(rel, {})
-            lines.append(
-                f"- **{Path(src_name).stem}**: {clean_summary} (nguồn: `Inbox/{src_name}`, {today}) "
-                f"<!-- k:{key} c:{cat} u:{today} -->"
-            )
-            updated_text = replace_mochi_block(raw, "\n".join(lines), frontmatter_updates={"updated": today})
-            atomic_write_text(target_path, updated_text, mode=0o600)
-            self._mtime_cache.pop(rel, None)
+            skeleton = self._skeleton_for_note(rel, cat, today)
+
+            def _transform(raw: str) -> str:
+                _, inner, _ = split_mochi_block(raw)
+                lines = [ln for ln in (inner or "").splitlines() if ln.strip()]
+                # Deliberately UNSIGNED so untrusted Inbox content never becomes a trusted prompt fact
+                lines.append(
+                    f"- **{Path(src_name).stem}** *(nguồn: `Inbox/{src_name}`, {today})*: {clean_summary}"
+                )
+                return replace_mochi_block(raw, "\n".join(lines), frontmatter_updates={"updated": today})
+
+            target_path = self._safe_rmw(rel, _transform, default_skeleton=skeleton)
 
             if archive:
                 src_path = self.root / DIR_INBOX / src_name
@@ -1238,6 +1605,13 @@ class ObsidianVault:
                     done_dir = self.root / DIR_INBOX / "_Đã xử lý"
                     done_dir.mkdir(parents=True, exist_ok=True)
                     dest = done_dir / src_name
+                    if dest.exists():
+                        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                        dest = done_dir / f"{src_path.stem}-{stamp}{src_path.suffix}"
+                        counter = 1
+                        while dest.exists():
+                            dest = done_dir / f"{src_path.stem}-{stamp}-{counter}{src_path.suffix}"
+                            counter += 1
                     os.replace(src_path, dest)
                     self._mtime_cache.pop(f"{DIR_INBOX}/{src_name}", None)
 
@@ -1254,7 +1628,7 @@ class ObsidianVault:
         return out
 
     def extract_flashcards(self, topic: str = "", max_cards: int = 10) -> tuple[str, list[dict[str, Any]]]:
-        """Parse notes in Học/ into flashcard Q&A items compatible with player.show_quiz."""
+        """Parse notes in Học/ into flashcard Q&A items."""
         notes = self.refresh()
         want = fold_vi(topic).strip()
         selected: list[dict[str, Any]] = []
@@ -1280,7 +1654,6 @@ class ObsidianVault:
         i = 0
         while i < len(lines):
             ln = lines[i].strip()
-            # Format 1: Q: ... / A: ... or Hỏi: ... / Đáp: ...
             q_m = re.match(r"^(?:Q|Hỏi)\s*:\s*(.+)$", ln, re.IGNORECASE)
             if q_m:
                 q_text = q_m.group(1).strip()
@@ -1291,31 +1664,31 @@ class ObsidianVault:
                         a_text = a_m.group(1).strip()
                         i += 1
                 if q_text and a_text:
-                    cards.append({"q": q_text, "a": a_text, "source": source_title})
+                    cards.append({"question": q_text, "answer": a_text, "q": q_text, "a": a_text, "source": source_title})
                 i += 1
                 continue
 
-            # Format 2: Term :: Definition
             if "::" in ln and not ln.startswith("#"):
                 left, right = ln.split("::", 1)
                 term = left.lstrip("-* ").strip().strip("*")
                 defn = right.strip()
                 if term and defn:
-                    cards.append({"q": f"{term} là gì?", "a": defn, "source": source_title})
+                    q_text = f"{term} là gì?"
+                    cards.append({"question": q_text, "answer": defn, "q": q_text, "a": defn, "source": source_title})
                 i += 1
                 continue
 
-            # Format 3: - **Term**: Definition
             kv = _BULLET_KV_RE.match(_FACT_META_RE.sub("", ln))
             if kv:
                 term = kv.group("label").strip()
                 defn = kv.group("val").strip()
                 if term and defn and len(term) <= 80:
-                    cards.append({"q": f"Giải thích: {term}", "a": defn, "source": source_title})
+                    q_text = f"Giải thích: {term}"
+                    cards.append({"question": q_text, "answer": defn, "q": q_text, "a": defn, "source": source_title})
             i += 1
         return cards
 
-    # ── Feature (e): Projects (GitHub sync + Internship Tracker) ─────────────
+    # ── Feature (e): Projects (untrusted GitHub block + Internship Tracker) ──
 
     def sync_github_repo_note(
         self,
@@ -1324,8 +1697,9 @@ class ObsidianVault:
         issues: list[dict[str, Any]] | None = None,
         ci_runs: list[dict[str, Any]] | None = None,
         repo_url: str = "",
+        errors: list[str] | None = None,
     ) -> Path:
-        """Update Dự án/<repo>.md Mochi block with open PRs, issues, and CI."""
+        """Update Dự án/<repo>.md untrusted GitHub block (NEVER parsed as trusted facts)."""
         short_name = repo_name.split("/")[-1] if "/" in repo_name else repo_name
         safe_name = sanitize_filename(short_name)
         rel = f"{DIR_PROJECTS}/{safe_name}.md"
@@ -1333,60 +1707,50 @@ class ObsidianVault:
 
         with self._lock:
             self.ensure_initialized()
-            path = self.root / rel
-            if path.exists():
-                raw = path.read_text(encoding="utf-8", errors="replace")
-            else:
-                raw = self._skeleton_for_note(rel, "projects", today)
+            skeleton = self._skeleton_for_note(rel, "projects", today)
 
-            lines = [f"### GitHub Status ({today})"]
+            lines = [f"### GitHub Status ({today}) *(untrusted external data)*"]
             if repo_url:
-                lines.append(f"- Repo: {repo_url}")
-            if prs:
-                lines.append("#### Open PRs")
-                for pr in prs[:10]:
-                    num = pr.get("number", "")
-                    title = str(pr.get("title") or "").strip()
-                    url = str(pr.get("url") or "").strip()
-                    lines.append(f"- PR #{num}: {title}" + (f" ({url})" if url else ""))
-            else:
-                lines.append("- Open PRs: 0")
+                lines.append(f"- Repo: {sanitize_external_text(repo_url)}")
+            if errors:
+                lines.append(f"- Sync warnings: {sanitize_external_text('; '.join(errors))}")
+            if prs is not None:
+                if prs:
+                    lines.append("#### Open PRs")
+                    for pr in prs[:10]:
+                        num = pr.get("number", "")
+                        title = sanitize_external_text(str(pr.get("title") or "").strip())
+                        url = sanitize_external_text(str(pr.get("url") or "").strip())
+                        lines.append(f"- PR #{num}: {title}" + (f" ({url})" if url else ""))
+                else:
+                    lines.append("- Open PRs: 0")
 
-            if issues:
-                lines.append("#### Open Issues")
-                for iss in issues[:10]:
-                    num = iss.get("number", "")
-                    title = str(iss.get("title") or "").strip()
-                    url = str(iss.get("url") or "").strip()
-                    lines.append(f"- Issue #{num}: {title}" + (f" ({url})" if url else ""))
-            else:
-                lines.append("- Open Issues: 0")
+            if issues is not None:
+                if issues:
+                    lines.append("#### Open Issues")
+                    for iss in issues[:10]:
+                        num = iss.get("number", "")
+                        title = sanitize_external_text(str(iss.get("title") or "").strip())
+                        url = sanitize_external_text(str(iss.get("url") or "").strip())
+                        lines.append(f"- Issue #{num}: {title}" + (f" ({url})" if url else ""))
+                else:
+                    lines.append("- Open Issues: 0")
 
             if ci_runs:
                 lines.append("#### CI")
                 for run in ci_runs[:5]:
-                    title = str(run.get("displayTitle") or run.get("name") or "CI").strip()
-                    status = str(run.get("conclusion") or run.get("status") or "").strip()
+                    title = sanitize_external_text(str(run.get("displayTitle") or run.get("name") or "CI").strip())
+                    status = sanitize_external_text(str(run.get("conclusion") or run.get("status") or "").strip())
                     lines.append(f"- {title}: {status}")
 
-            # Preserve any existing Mochi fact lines (<!-- k:... -->) inside block
-            _, old_inner, _ = split_mochi_block(raw)
-            preserved_facts = [
-                ln for ln in (old_inner or "").splitlines()
-                if _FACT_META_RE.search(ln)
-            ]
-            if preserved_facts:
-                lines.append("")
-                lines.extend(preserved_facts)
+            def _transform(raw: str) -> str:
+                return replace_github_block(
+                    raw,
+                    "\n".join(lines),
+                    frontmatter_updates={"updated": today, "repo": repo_name, "category": "projects"},
+                )
 
-            updated_text = replace_mochi_block(
-                raw,
-                "\n".join(lines),
-                frontmatter_updates={"updated": today, "repo": repo_name, "category": "projects"},
-            )
-            atomic_write_text(path, updated_text, mode=0o600)
-            self._mtime_cache.pop(rel, None)
-            return path
+            return self._safe_rmw(rel, _transform, default_skeleton=skeleton)
 
     def update_internship_tracker(
         self,
@@ -1399,59 +1763,53 @@ class ObsidianVault:
     ) -> Path:
         """Add or update a row in Dự án/Internship Tracker.md."""
         today = datetime.now().strftime("%Y-%m-%d")
-        comp = company.replace("|", "/").strip()
-        rl = role.replace("|", "/").strip()
-        st = status.replace("|", "/").strip() or "Applied"
-        dt = (applied_date or today).replace("|", "/").strip()
-        lk = link.replace("|", "/").strip()
-        nt = notes.replace("|", "/").strip()
+        comp = sanitize_external_text(company).replace("|", "/").strip()
+        rl = sanitize_external_text(role).replace("|", "/").strip()
+        st = sanitize_external_text(status).replace("|", "/").strip() or "Applied"
+        dt = sanitize_external_text(applied_date or today).replace("|", "/").strip()
+        lk = sanitize_external_text(link).replace("|", "/").strip()
+        nt = encode_inline(sanitize_external_text(notes)).replace("|", "/").strip()
 
         with self._lock:
             self.ensure_initialized()
-            path = self.root / INTERNSHIP_TRACKER_REL
-            raw = path.read_text(encoding="utf-8", errors="replace")
-            _, inner, _ = split_mochi_block(raw)
-            rows = self._parse_internship_rows(inner or "")
 
-            updated_existing = False
-            for r in rows:
-                if fold_vi(r["company"]) == fold_vi(comp) and fold_vi(r["role"]) == fold_vi(rl):
-                    r["status"] = st
-                    if applied_date:
-                        r["date"] = dt
-                    if lk:
-                        r["link"] = lk
-                    if nt:
-                        r["notes"] = nt
-                    updated_existing = True
-                    break
-            if not updated_existing:
-                rows.append({
-                    "company": comp,
-                    "role": rl,
-                    "status": st,
-                    "date": dt,
-                    "link": lk,
-                    "notes": nt,
-                })
+            def _transform(raw: str) -> str:
+                _, inner, _ = split_mochi_block(raw)
+                rows = self._parse_internship_rows(inner or "")
 
-            table_lines = [
-                "| Công ty | Vị trí | Trạng thái | Ngày nộp | Link | Ghi chú |",
-                "| --- | --- | --- | --- | --- | --- |",
-            ]
-            for r in rows:
-                table_lines.append(
-                    f"| {r['company']} | {r['role']} | {r['status']} | {r['date']} | {r['link']} | {r['notes']} |"
-                )
+                updated_existing = False
+                for r in rows:
+                    if fold_vi(r["company"]) == fold_vi(comp) and fold_vi(r["role"]) == fold_vi(rl):
+                        r["status"] = st
+                        if applied_date:
+                            r["date"] = dt
+                        if lk:
+                            r["link"] = lk
+                        if nt:
+                            r["notes"] = nt
+                        updated_existing = True
+                        break
+                if not updated_existing:
+                    rows.append({
+                        "company": comp,
+                        "role": rl,
+                        "status": st,
+                        "date": dt,
+                        "link": lk,
+                        "notes": nt,
+                    })
 
-            updated_text = replace_mochi_block(
-                raw,
-                "\n".join(table_lines),
-                frontmatter_updates={"updated": today},
-            )
-            atomic_write_text(path, updated_text, mode=0o600)
-            self._mtime_cache.pop(INTERNSHIP_TRACKER_REL, None)
-            return path
+                table_lines = [
+                    "| Công ty | Vị trí | Trạng thái | Ngày nộp | Link | Ghi chú |",
+                    "| --- | --- | --- | --- | --- | --- |",
+                ]
+                for r in rows:
+                    table_lines.append(
+                        f"| {r['company']} | {r['role']} | {r['status']} | {r['date']} | {r['link']} | {r['notes']} |"
+                    )
+                return replace_mochi_block(raw, "\n".join(table_lines), frontmatter_updates={"updated": today})
+
+            return self._safe_rmw(INTERNSHIP_TRACKER_REL, _transform)
 
     def list_internships(self) -> list[dict[str, str]]:
         notes = self.refresh()
@@ -1482,22 +1840,28 @@ class ObsidianVault:
             })
         return rows
 
-    # ── Quick notes (for actions/notes.py) ───────────────────────────────────
+    # ── Quick notes (for actions/notes.py, multiline-safe & phone-scrubbed) ──
 
     def load_quick_notes(self) -> list[dict[str, str]]:
         with self._lock:
             path = self.root / QUICK_NOTES_REL
             if not path.exists():
                 return []
-            raw = path.read_text(encoding="utf-8", errors="replace")
+            try:
+                raw = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return []
             _, inner, _ = split_mochi_block(raw)
             rows: list[dict[str, str]] = []
             for ln in (inner or "").splitlines():
-                m = re.match(r"^\s*-\s+\[(?P<id>[^\]]+)\]\s+(?P<text>.+?)(?:\s+<!--\s*u:(?P<upd>[^\s]+)\s*-->)?\s*$", ln)
+                m = re.match(
+                    r"^\s*-\s+\[(?P<id>[^\]]+)\]\s+(?P<text>.+?)(?:\s+<!--\s*u:(?P<upd>[^\s]+)\s*-->)?\s*$",
+                    ln,
+                )
                 if m:
                     rows.append({
                         "id": m.group("id").strip(),
-                        "text": m.group("text").strip(),
+                        "text": decode_inline(m.group("text").strip()),
                         "updated": (m.group("upd") or "").strip(),
                     })
             return rows
@@ -1506,54 +1870,140 @@ class ObsidianVault:
         today = datetime.now().strftime("%Y-%m-%d")
         with self._lock:
             self.ensure_initialized()
-            path = self.root / QUICK_NOTES_REL
-            if path.exists():
-                raw = path.read_text(encoding="utf-8", errors="replace")
-            else:
-                raw = self._skeleton_for_note(QUICK_NOTES_REL, "notes", today)
-            lines = [
-                f"- [{r['id']}] {r['text']} <!-- u:{r.get('updated', today)} -->"
-                for r in rows
-            ]
-            updated_text = replace_mochi_block(raw, "\n".join(lines), frontmatter_updates={"updated": today})
-            atomic_write_text(path, updated_text, mode=0o600)
-            self._mtime_cache.pop(QUICK_NOTES_REL, None)
-            return path
+            skeleton = self._skeleton_for_note(QUICK_NOTES_REL, "notes", today)
+
+            def _transform(raw: str) -> str:
+                lines = [
+                    f"- [{r['id']}] {encode_inline(sanitize_external_text(r['text']))} <!-- u:{r.get('updated', today)} -->"
+                    for r in rows
+                ]
+                return replace_mochi_block(raw, "\n".join(lines), frontmatter_updates={"updated": today})
+
+            return self._safe_rmw(QUICK_NOTES_REL, _transform, default_skeleton=skeleton)
 
 
-def migrate_json_to_vault(json_path: Path, vault_root: Path) -> dict[str, int]:
-    """Migrate structured facts from long_term.json into an Obsidian vault.
+def _backup_file(path: Path) -> Path | None:
+    """Create a timestamped 0o600 backup inside ``<parent>/backups/`` before migrating."""
+    if not path.exists():
+        return None
+    backup_dir = path.parent / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = backup_dir / f"{path.name}.{stamp}"
+    counter = 1
+    while dest.exists():
+        dest = backup_dir / f"{path.name}.{stamp}-{counter}"
+        counter += 1
+    shutil.copy2(path, dest)
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        pass
+    return dest
 
-    Reads ``json_path`` read-only; never prints private values.
-    Returns per-category migrated counts.
+
+def migrate_json_to_vault(
+    json_path: Path,
+    vault_root: Path,
+    notes_json_path: Path | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """One-time, idempotent migration from long_term.json (+ notes.json) into Obsidian vault.
+
+    - Checks ``.obsidian/mochi_migration.json`` marker; if already present (and not ``force``),
+      returns immediately without overwriting vault edits or resurrecting deleted facts.
+    - Creates timestamped 0o600 backups of ``json_path`` and ``notes_json_path`` before writing.
+    - Never overwrites an existing fact already present in the vault.
+    - Reads source JSON files read-only and never prints private values.
     """
     vault = ObsidianVault(vault_root)
     vault.ensure_initialized()
-    if not json_path.exists():
-        return {"total": 0}
-    data = json.loads(json_path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        return {"total": 0}
+    marker_path = vault.root / MIGRATION_MARKER_REL
+    if marker_path.exists() and not force:
+        try:
+            prev = json.loads(marker_path.read_text(encoding="utf-8"))
+        except Exception:
+            prev = {}
+        return {"already_migrated": True, "total": 0, "skipped_empty": 0, "previous": prev}
 
-    counts: dict[str, int] = {}
+    backup_lt = _backup_file(json_path) if json_path and json_path.exists() else None
+    backup_notes = _backup_file(notes_json_path) if notes_json_path and notes_json_path.exists() else None
+
+    existing_facts = vault.load_facts_dict()
+    counts: dict[str, int] = {cat: 0 for cat in FACT_CATEGORIES}
     total = 0
-    for cat in FACT_CATEGORIES:
-        items = data.get(cat)
-        if not isinstance(items, dict):
-            continue
-        cat_count = 0
-        for key, entry in items.items():
-            if isinstance(entry, dict):
-                val = str(entry.get("value") or "").strip()
-                upd = str(entry.get("updated") or "").strip() or None
-            else:
-                val = str(entry or "").strip()
-                upd = None
-            if not val:
-                continue
-            vault.upsert_fact(cat, key, val, updated=upd)
-            cat_count += 1
-            total += 1
-        counts[cat] = cat_count
-    counts["total"] = total
-    return counts
+    skipped_empty = 0
+    skipped_existing = 0
+
+    if json_path and json_path.exists():
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+        if isinstance(data, dict):
+            for cat in FACT_CATEGORIES:
+                items = data.get(cat)
+                if not isinstance(items, dict):
+                    continue
+                for key, entry in items.items():
+                    if isinstance(entry, dict):
+                        val = str(entry.get("value") or "").strip()
+                        upd = str(entry.get("updated") or "").strip() or None
+                    else:
+                        val = str(entry or "").strip()
+                        upd = None
+                    if not val:
+                        skipped_empty += 1
+                        continue
+                    norm_k = normalize_key(key)
+                    if norm_k in existing_facts.get(cat, {}):
+                        skipped_existing += 1
+                        continue
+                    vault.upsert_fact(cat, norm_k, val, updated=upd)
+                    counts[cat] += 1
+                    total += 1
+
+    # Also migrate legacy notes.json into Mochi/Ghi chú nhanh.md (merging by id)
+    notes_migrated = 0
+    if notes_json_path and notes_json_path.exists():
+        try:
+            legacy_notes = json.loads(notes_json_path.read_text(encoding="utf-8"))
+        except Exception:
+            legacy_notes = []
+        if isinstance(legacy_notes, list) and legacy_notes:
+            cur_rows = vault.load_quick_notes()
+            seen_ids = {r.get("id") for r in cur_rows}
+            for row in legacy_notes:
+                if not isinstance(row, dict):
+                    skipped_empty += 1
+                    continue
+                txt = str(row.get("text") or "").strip()
+                if not txt:
+                    skipped_empty += 1
+                    continue
+                nid = str(row.get("id") or datetime.now().strftime("%Y%m%d%H%M%S"))
+                if nid in seen_ids:
+                    continue
+                cur_rows.append({
+                    "id": nid,
+                    "text": txt,
+                    "updated": str(row.get("updated") or datetime.now().strftime("%Y-%m-%d")),
+                })
+                seen_ids.add(nid)
+                notes_migrated += 1
+            if notes_migrated:
+                vault.save_quick_notes(cur_rows)
+
+    result: dict[str, Any] = {
+        "already_migrated": False,
+        "migrated_at": datetime.now().isoformat(timespec="seconds"),
+        "counts": counts,
+        "total": total,
+        "notes_migrated": notes_migrated,
+        "skipped_empty": skipped_empty,
+        "skipped_existing": skipped_existing,
+        "backup_long_term": str(backup_lt) if backup_lt else "",
+        "backup_notes": str(backup_notes) if backup_notes else "",
+    }
+    atomic_write_text(marker_path, json.dumps(result, indent=2, ensure_ascii=False) + "\n", mode=0o600)
+    return result
