@@ -45,14 +45,20 @@ def translate_to_english(text: str) -> str:
 
 
 def resolve_policy(contact: str, resolved_name: str = "") -> dict:
+    info = {"policy": "en", "source": "", "kind": "default", "chat_guid": "", "rule": "default"}
     try:
         from memory.memory_manager import get_vault
         vault = get_vault(create_if_missing=False)
         if vault is not None:
-            return vault.text_language_for(contact, resolved_name=resolved_name)
+            info = vault.text_language_for(contact, resolved_name=resolved_name)
     except Exception:
         pass
-    return {"policy": "en", "source": "", "kind": "default", "chat_guid": ""}
+    rule = info.get("rule") or ("note" if info.get("source") else "default")
+    policy = info.get("policy") or "en"
+    kind = info.get("kind") or "default"
+    print(f"[TextLanguage] rule={rule} policy={policy} kind={kind}")
+    info["rule"] = rule
+    return info
 
 
 def prepare_outgoing_text(contact: str, text: str, resolved_name: str = "") -> dict:

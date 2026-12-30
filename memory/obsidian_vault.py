@@ -119,8 +119,13 @@ _CONTACT_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _TEXT_LANG_LINE_RE = re.compile(
-    r"^(?:[-*]\s+)?(?:\*\*)?(?:text_language|ngôn ngữ nhắn tin|ngon ngu nhan tin)"
+    r"^(?:[-*]\s+)?(?:\*\*)?(?:text_language|message_language|ngôn ngữ nhắn tin|ngon ngu nhan tin)"
     r"(?:\*\*)?\s*:\s*(.+)$",
+    re.IGNORECASE,
+)
+_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]")
+_MEMBER_HEADING_RE = re.compile(
+    r"^(?:#{1,6}\s+)?(?:members|thành viên|thanh vien)\s*:?\s*$",
     re.IGNORECASE,
 )
 _LABEL_VALUE_RE = re.compile(
@@ -226,24 +231,101 @@ def note_is_owner_tools(meta: dict[str, Any] | None) -> bool:
 
 
 def normalize_text_language(raw: str) -> str:
-    """Return 'en', 'match', or '' when the value is missing/unknown."""
+    """Return 'en', 'match', or '' when the value is missing/unknown.
+
+    Accepts short keys and natural Vietnamese/English phrases used in notes.
+    """
     val = fold_vi(str(raw or "")).strip().strip("\"'")
+    val = re.sub(r"\s+", " ", val)
+    if not val:
+        return ""
     if val in {"en", "english", "tieng anh", "always english"}:
         return "en"
     if val in {"match", "same", "owner", "spoken", "as spoken", "theo loi noi"}:
         return "match"
+    en_phrases = (
+        "luon tieng anh",
+        "luon luon tieng anh",
+        "always english",
+        "always en",
+        "tu dich",
+        "auto translate",
+        "auto-translate",
+        "dich sang tieng anh",
+    )
+    match_phrases = (
+        "tieng nao gui tieng do",
+        "gui bang tieng",
+        "tieng han han noi",
+        "same language",
+        "language the owner spoke",
+        "as the owner spoke",
+        "match the owner",
+        "theo tieng nguoi noi",
+    )
+    if any(phrase in val for phrase in en_phrases):
+        return "en"
+    if any(phrase in val for phrase in match_phrases):
+        return "match"
     return ""
 
 
-def parse_note_text_language(meta: dict[str, Any] | None, owner_text: str = "") -> str:
-    raw = str((meta or {}).get("text_language") or "").strip()
+def note_rule_text(note: dict[str, Any] | None) -> str:
+    """Owner prose plus Mochi-managed block text, with fact signatures stripped."""
+    note = note or {}
+    inner = _FACT_META_RE.sub("", str(note.get("mochi_inner") or ""))
+    owner = str(note.get("owner_text") or "")
+    return (owner + "\n" + inner).strip()
+
+
+def parse_note_text_language(
+    meta: dict[str, Any] | None,
+    owner_text: str = "",
+    mochi_inner: str = "",
+) -> str:
+    meta = meta or {}
+    raw = str(meta.get("text_language") or meta.get("message_language") or "").strip()
     if not raw:
-        for line in str(owner_text or "").splitlines():
+        blob = (str(owner_text or "") + "\n" + _FACT_META_RE.sub("", str(mochi_inner or "")))
+        for line in blob.splitlines():
             m = _TEXT_LANG_LINE_RE.match(line.strip())
             if m:
                 raw = m.group(1).strip()
                 break
     return normalize_text_language(raw)
+
+
+def load_address_book() -> dict[str, Any]:
+    """Legacy people.json nicknames. Tests may override actions.imessage._PEOPLE."""
+    path = Path(__file__).resolve().parent.parent / "config" / "people.json"
+    try:
+        from actions import imessage as _imessage
+        path = Path(getattr(_imessage, "_PEOPLE", path))
+    except Exception:
+        pass
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def address_book_hits(spoken: str, section: str = "people") -> list[dict[str, Any]]:
+    want = fold_vi(spoken).strip()
+    raw_want = " ".join(str(spoken or "").casefold().split())
+    if not want:
+        return []
+    hits: list[dict[str, Any]] = []
+    for entry in load_address_book().get(section, []) or []:
+        if not isinstance(entry, dict):
+            continue
+        names = [str(entry.get("name") or ""), str(entry.get("search") or "")]
+        names.extend(str(a) for a in (entry.get("aliases") or []))
+        folded = {fold_vi(n).strip() for n in names if str(n).strip()}
+        raw = {" ".join(str(n).casefold().split()) for n in names if str(n).strip()}
+        if want in folded or raw_want in raw:
+            hits.append(entry)
+    return hits
 
 
 def query_wants_private_details(query: str) -> bool:
@@ -1708,7 +1790,7 @@ class ObsidianVault:
             return self._safe_rmw(rel, _transform, default_skeleton=skeleton)
 
     def person_aliases_from_note(self, note: dict[str, Any]) -> tuple[str, list[str]]:
-        """Collect contact_name and aliases from frontmatter and owner-written body lines."""
+        """Collect contact_name and aliases from frontmatter, owner text, and Mochi blocks."""
         meta = note.get("meta") or {}
         title = str(note.get("title") or "").strip()
         contact = str(meta.get("contact_name") or "").strip() or title
@@ -1718,8 +1800,8 @@ class ObsidianVault:
             aliases.extend(str(a).strip() for a in raw_aliases if str(a).strip())
         elif isinstance(raw_aliases, str) and raw_aliases.strip() and raw_aliases.strip() != "[]":
             aliases.extend(a.strip() for a in raw_aliases.split(",") if a.strip())
-        for raw_ln in str(note.get("owner_text") or "").splitlines():
-            s = raw_ln.strip()
+        for raw_ln in note_rule_text(note).splitlines():
+            s = _FACT_META_RE.sub("", raw_ln).strip()
             alias_m = _ALIAS_LINE_RE.match(s)
             if alias_m:
                 aliases.extend(
@@ -1767,10 +1849,72 @@ class ObsidianVault:
                 })
         return matches
 
+    def _prefer_canonical_hints(self, hints: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """When duplicate notes are the same person, keep the canonical title."""
+        if len(hints) <= 1:
+            return hints
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        for hint in hints:
+            key = self._canonical_person_key(hint.get("title") or hint.get("contact_name") or "")
+            buckets.setdefault(key or hint.get("note") or "", []).append(hint)
+        chosen: list[dict[str, Any]] = []
+        for group in buckets.values():
+            ranked = sorted(
+                group,
+                key=lambda h: (
+                    1 if _PERSON_TITLE_NOISE_RE.search(str(h.get("title") or "")) else 0,
+                    len(str(h.get("title") or "")),
+                    str(h.get("title") or ""),
+                ),
+            )
+            keep = dict(ranked[0])
+            aliases = list(keep.get("aliases") or [])
+            for extra in ranked[1:]:
+                for alias in extra.get("aliases") or []:
+                    if alias not in aliases:
+                        aliases.append(alias)
+            keep["aliases"] = aliases
+            chosen.append(keep)
+        return chosen
+
+    def _hints_for_display_name(self, display_name: str) -> list[dict[str, Any]]:
+        """Map an address-book display name such as 'Khan' onto a vault note."""
+        want = fold_vi(display_name).strip()
+        if not want:
+            return []
+        direct = self.find_person_contact_hints(display_name)
+        if direct:
+            return direct
+        notes = self.refresh()
+        matches: list[dict[str, Any]] = []
+        token_re = re.compile(rf"(?:^|\s){re.escape(want)}(?:\s|$)")
+        for rel, note in sorted(notes.items()):
+            if not rel.startswith(f"{DIR_PEOPLE}/") or note["is_guide"] or note["untrusted"]:
+                continue
+            if str((note.get("meta") or {}).get("type") or "").strip().lower() == "group-chat":
+                continue
+            contact, aliases = self.person_aliases_from_note(note)
+            haystacks = [fold_vi(note["title"]), fold_vi(contact), *(fold_vi(a) for a in aliases)]
+            if any(token_re.search(h) or h == want for h in haystacks if h):
+                matches.append({
+                    "note": rel,
+                    "title": note["title"],
+                    "contact_name": contact,
+                    "aliases": aliases,
+                })
+        return matches
+
     def distinct_person_contacts(self, spoken: str) -> list[dict[str, Any]]:
-        """Collapse duplicate notes that point at the same Contacts name."""
+        """Collapse duplicate notes that point at the same person, then bridge people.json."""
         grouped: dict[str, dict[str, Any]] = {}
-        for hint in self.find_person_contact_hints(spoken):
+        hints = list(self.find_person_contact_hints(spoken))
+        if not hints:
+            for entry in address_book_hits(spoken, "people"):
+                display = str(entry.get("name") or entry.get("search") or "").strip()
+                if display:
+                    hints.extend(self._hints_for_display_name(display))
+        hints = self._prefer_canonical_hints(hints)
+        for hint in hints:
             key = fold_vi(hint.get("contact_name") or hint.get("title") or "")
             if not key:
                 continue
@@ -1783,31 +1927,66 @@ class ObsidianVault:
                 if alias not in merged:
                     merged.append(alias)
             existing["aliases"] = merged
-        return list(grouped.values())
+        return self._prefer_canonical_hints(list(grouped.values()))
 
     def find_person_contact_hint(self, spoken: str) -> dict[str, Any] | None:
         """Return a unique contact_name hint, or None when zero or multiple people match."""
         matches = self.distinct_person_contacts(spoken)
         return matches[0] if len(matches) == 1 else None
 
+    def _clean_member_name(self, raw: str) -> str:
+        text = _FACT_META_RE.sub("", str(raw or "")).strip()
+        link = _WIKILINK_RE.search(text)
+        if link:
+            return link.group(1).strip()
+        return text.lstrip("-* ").strip()
+
     def _group_members(self, note: dict[str, Any]) -> list[str]:
         meta = note.get("meta") or {}
         members = meta.get("members")
         out: list[str] = []
         if isinstance(members, list):
-            out.extend(str(m).strip() for m in members if str(m).strip())
+            out.extend(self._clean_member_name(m) for m in members if str(m).strip())
         elif isinstance(members, str) and members.strip():
-            out.extend(part.strip() for part in members.split(",") if part.strip())
-        for raw_ln in str(note.get("owner_text") or "").splitlines():
-            s = raw_ln.strip()
-            m = re.match(
+            out.extend(self._clean_member_name(part) for part in members.split(",") if part.strip())
+        in_member_list = False
+        for raw_ln in note_rule_text(note).splitlines():
+            s = _FACT_META_RE.sub("", raw_ln).strip()
+            if not s:
+                if in_member_list:
+                    continue
+                continue
+            if _MEMBER_HEADING_RE.match(s):
+                in_member_list = True
+                continue
+            inline = re.match(
                 r"^(?:[-*]\s+)?(?:\*\*)?(?:members|thành viên|thanh vien)(?:\*\*)?\s*:\s*(.+)$",
                 s,
                 re.IGNORECASE,
             )
-            if m:
-                out.extend(part.strip() for part in re.split(r"[,;/]", m.group(1)) if part.strip())
-        return out
+            if inline:
+                out.extend(self._clean_member_name(part) for part in re.split(r"[,;/]", inline.group(1)) if part.strip())
+                in_member_list = True
+                continue
+            if in_member_list:
+                if s.startswith("#"):
+                    in_member_list = False
+                    continue
+                if s.startswith("-") or s.startswith("*") or _WIKILINK_RE.search(s):
+                    name = self._clean_member_name(s)
+                    if name:
+                        out.append(name)
+                    continue
+                in_member_list = False
+        seen: set[str] = set()
+        uniq: list[str] = []
+        for name in out:
+            key = fold_vi(name)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            uniq.append(name)
+        return uniq
 
     def find_group_notes(self, spoken: str) -> list[dict[str, Any]]:
         want = fold_vi(spoken).strip()
@@ -1829,6 +2008,9 @@ class ObsidianVault:
                 fold_vi(contact.lstrip("_")),
                 *(fold_vi(a) for a in aliases),
             }
+            title_fold = fold_vi(title.lstrip("_"))
+            if "nhom gia dinh" in title_fold or "family group" in title_fold:
+                names.update({"family group", "nhom gia dinh", "nhom gia dinh"})
             guid = str(meta.get("chat_guid") or meta.get("chat_id") or "").strip()
             if want in names or (guid and spoken.strip() == guid):
                 hits.append({
@@ -1836,7 +2018,46 @@ class ObsidianVault:
                     "title": note["title"],
                     "chat_guid": guid,
                     "members": self._group_members(note),
-                    "text_language": parse_note_text_language(meta, note.get("owner_text") or ""),
+                    "text_language": parse_note_text_language(
+                        meta, note.get("owner_text") or "", note.get("mochi_inner") or ""
+                    ),
+                })
+        if hits:
+            return hits
+        alias_wants: set[str] = set()
+        for entry in address_book_hits(spoken, "groups"):
+            for raw in [entry.get("name"), entry.get("search"), *(entry.get("aliases") or [])]:
+                folded = fold_vi(str(raw or "")).strip()
+                if folded:
+                    alias_wants.add(folded)
+        if not alias_wants:
+            return hits
+        for rel, note in sorted(self.refresh().items()):
+            if not rel.startswith(f"{DIR_PEOPLE}/") or note["is_guide"] or note["untrusted"]:
+                continue
+            meta = note.get("meta") or {}
+            if str(meta.get("type") or "").strip().lower() != "group-chat":
+                continue
+            contact, aliases = self.person_aliases_from_note(note)
+            title = str(note["title"] or "")
+            names = {
+                fold_vi(title),
+                fold_vi(title.lstrip("_")),
+                fold_vi(contact),
+                *(fold_vi(a) for a in aliases),
+            }
+            title_fold = fold_vi(title.lstrip("_"))
+            if "nhom gia dinh" in title_fold or "family group" in title_fold:
+                names.update({"family group", "nhom gia dinh"})
+            if names & alias_wants:
+                hits.append({
+                    "note": rel,
+                    "title": note["title"],
+                    "chat_guid": str(meta.get("chat_guid") or meta.get("chat_id") or "").strip(),
+                    "members": self._group_members(note),
+                    "text_language": parse_note_text_language(
+                        meta, note.get("owner_text") or "", note.get("mochi_inner") or ""
+                    ),
                 })
         return hits
 
@@ -1865,26 +2086,38 @@ class ObsidianVault:
             member_langs: list[str] = []
             for member in group.get("members") or []:
                 hint = self.find_person_contact_hint(member)
-                if not hint:
-                    # Try matching a people note title directly
-                    for rel, note in notes.items():
-                        if not rel.startswith(f"{DIR_PEOPLE}/") or note["is_guide"]:
+                note = notes.get(hint["note"]) if hint else None
+                if note is None:
+                    for rel, cand in notes.items():
+                        if not rel.startswith(f"{DIR_PEOPLE}/") or cand["is_guide"]:
                             continue
-                        if fold_vi(note["title"]) == fold_vi(member) or fold_vi(str((note.get("meta") or {}).get("contact_name") or "")) == fold_vi(member):
-                            member_langs.append(parse_note_text_language(note.get("meta"), note.get("owner_text") or "") or "en")
+                        contact, aliases = self.person_aliases_from_note(cand)
+                        names = {fold_vi(cand["title"]), fold_vi(contact), *(fold_vi(a) for a in aliases)}
+                        if fold_vi(member) in names:
+                            note = cand
                             break
-                    continue
-                note = notes.get(hint["note"])
                 if note:
-                    member_langs.append(parse_note_text_language(note.get("meta"), note.get("owner_text") or "") or "en")
-            policy = group.get("text_language") or "en"
+                    explicit = parse_note_text_language(
+                        note.get("meta"), note.get("owner_text") or "", note.get("mochi_inner") or ""
+                    )
+                    if explicit:
+                        member_langs.append(explicit)
+            explicit_group = group.get("text_language") or ""
             if any(lang == "en" for lang in member_langs):
                 policy = "en"
+                rule = "note"
+            elif explicit_group:
+                policy = explicit_group
+                rule = "note"
+            else:
+                policy = "en"
+                rule = "default"
             return {
-                "policy": policy or "en",
+                "policy": policy,
                 "source": group["note"],
                 "kind": "group",
                 "chat_guid": group.get("chat_guid") or "",
+                "rule": rule,
             }
 
         person_hits = []
@@ -1900,9 +2133,17 @@ class ObsidianVault:
             uniq.append(hit)
         if len(uniq) == 1:
             note = notes.get(uniq[0]["note"]) or {}
-            policy = parse_note_text_language(note.get("meta"), note.get("owner_text") or "") or "en"
-            return {"policy": policy, "source": uniq[0]["note"], "kind": "person", "chat_guid": ""}
-        return {"policy": "en", "source": "", "kind": "default", "chat_guid": ""}
+            explicit = parse_note_text_language(
+                note.get("meta"), note.get("owner_text") or "", note.get("mochi_inner") or ""
+            )
+            return {
+                "policy": explicit or "en",
+                "source": uniq[0]["note"],
+                "kind": "person",
+                "chat_guid": "",
+                "rule": "note" if explicit else "default",
+            }
+        return {"policy": "en", "source": "", "kind": "default", "chat_guid": "", "rule": "default"}
 
     @staticmethod
     def _canonical_person_key(title: str) -> str:
