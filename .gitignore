@@ -7,6 +7,8 @@
 # ── Secrets. Committing any of these publishes them. ──────────────────────────
 # your Gemini API key, plus per-plugin credentials
 config/api_keys.json
+config/api_keys.json.tmp
+config/*.tmp
 # the dashboard's TLS private key and certificate
 config/certs/
 # a LINKED WhatsApp session — committing it hands somebody your WhatsApp account
@@ -21,6 +23,9 @@ config/whatsapp_web/
 # ── Personal data the assistant accumulates about you ─────────────────────────
 memory/long_term.json
 memory/long_term.md
+memory/long_term.json.tmp
+memory/*.broken-*
+memory/*.tmp
 memory/*.db
 memory/notes.json
 memory/activity.jsonl
@@ -55,6 +60,7 @@ desktop.ini
 
 # ── Runtime output ────────────────────────────────────────────────────────────
 *.log
+Mochi.log
 logs/
 downloads/
 screenshots/

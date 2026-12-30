@@ -27,6 +27,18 @@ A personal AI assistant for Mac. Talk to it in Vietnamese or English and it open
 
 Your key is stored on your computer in `config/api_keys.json`. Voice audio is sent to Google while a session is open.
 
+## Your data stays local
+
+These stay on your computer and are not committed:
+
+- `config/api_keys.json` and any Google `token.json` or `credentials.json`
+- iMessage Hub tokens under `~/.imessage-hub/`
+- `memory/long_term.json`, `memory/long_term.md`, notes, activity log, briefing state, and style profile or social-export text
+- `config/people.json`, reminder databases, `Mochi.log`, and other `*.log` files
+- dashboard certificates under `config/certs/`
+
+A clone starts empty. Tests use fake names, `example.com` addresses, and `555` numbers.
+
 ### iMessage Hub
 
 Mochi talks to [iMessage Hub](https://github.com/hhanng/imessage-hub) over MCP. Defaults:

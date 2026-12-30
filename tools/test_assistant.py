@@ -205,7 +205,7 @@ def test_notes_and_mail_confirm():
     ran = []
     confirm.bind(lambda *_: None, lambda: None)
     mail.google_api.send_mail = lambda *a, **k: ran.append(a) or {"id": "m1"}
-    out = mail.mail({"action": "send", "to": "a@b.co", "subject": "Hi", "body": "Hello"})
+    out = mail.mail({"action": "send", "to": "a@example.com", "subject": "Hi", "body": "Hello"})
     assert "CONFIRMATION_PENDING" in out and not ran
     confirm.resolve(True)
     import time
@@ -237,8 +237,8 @@ def test_recipient_certainty():
     assert chosen is None
     chosen, why = decide("+15555550101", [])
     assert chosen and chosen["handle"] == "+15555550101"
-    chosen, why = decide("a@b.co", [])
-    assert chosen and chosen["handle"] == "a@b.co"
+    chosen, why = decide("a@example.com", [])
+    assert chosen and chosen["handle"] == "a@example.com"
 
 
 def test_owner_send_cancel_window():
