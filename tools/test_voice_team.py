@@ -101,7 +101,8 @@ assert "draft_create" not in rpc, "no draft before the yes"
 confirm.resolve(True); time.sleep(0.1)
 assert rpc[-1] == "draft_create" and approved == [7]
 for raw, full in (("214-555-0100", "+12145550100"), ("1 (214) 555-0100", "+12145550100"),
-                  ("0912 345 678", "+84912345678"), ("+84912345678", "+84912345678"), ("a@b.co", "a@b.co")):
+                  ("0912 345 678", "+84912345678"), ("+84912345678", "+84912345678"),
+                  ("a@example.com", "a@example.com")):
     assert imessage._dial(raw) == full, raw
 real_rpc = imessage._rpc
 imessage._rpc = lambda *_a, **_k: {"chats": [
