@@ -25,6 +25,7 @@ WHY THIS IS CACHED
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from typing import Optional
@@ -195,6 +196,25 @@ def _display_name(name: str, devices) -> str:
 _RATES = {"input": 16000, "output": 24000}
 
 
+def _avoid_iphone_mic() -> None:
+    """macOS makes a nearby iPhone the default microphone (Continuity). Use the
+    Mac's own instead; a microphone the user picked by name still wins."""
+    if sys.platform != "darwin":
+        return
+    try:
+        import sounddevice as sd
+
+        if "iphone" not in str(sd.query_devices(kind="input").get("name", "")).lower():
+            return
+        for idx, dev in enumerate(sd.query_devices()):
+            if dev.get("max_input_channels", 0) > 0 and "iphone" not in str(dev.get("name", "")).lower():
+                sd.default.device = (idx, None)
+                print(f"[Audio] using {dev.get('name')} instead of the iPhone microphone")
+                return
+    except Exception as e:
+        print(f"[Audio] could not check the default microphone: {e}")
+
+
 def configure(input_rate: int, output_rate: int) -> None:
     """Tell this module the sample rates the audio streams will use, so the
     picker can rule out devices that cannot be opened at them.
@@ -206,6 +226,7 @@ def configure(input_rate: int, output_rate: int) -> None:
     _RATES["output"] = int(output_rate)
     with _cache_lock:
         _cache = None
+    _avoid_iphone_mic()
 
 
 def _usable(idx: int, kind: str) -> bool:

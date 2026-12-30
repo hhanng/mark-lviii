@@ -345,7 +345,12 @@ def _gemini_usable() -> bool:
 
 def _load_system_prompt() -> str:
     try:
-        return PROMPT_PATH.read_text(encoding="utf-8")
+        text = PROMPT_PATH.read_text(encoding="utf-8")
+        # Owner-only facts stay out of the shared prompt (gitignored file).
+        personal = BASE_DIR / "config" / "personal_prompt.txt"
+        if personal.is_file():
+            text += "\n" + personal.read_text(encoding="utf-8")
+        return text
     except Exception:
         return (
             "You are JARVIS, Tony Stark's AI assistant. "
