@@ -13,8 +13,10 @@ import os
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from typing import Any, Callable, Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse, urlunparse
 
 PROTOCOL = "2025-03-26"
 _CLIENT = {"name": "mochi", "version": "1.0"}
@@ -138,7 +140,7 @@ class HttpMcpClient:
 
     def __init__(self, url: str, headers: dict | None = None, timeout: float = 30.0,
                  opener: Callable | None = None):
-        self.url = url.rstrip("/")
+        self.url = (url or "").strip()
         self.headers = dict(headers or {})
         self.timeout = timeout
         self._opener = opener  # test hook: (url, headers, body, timeout) -> (status, headers, body)
@@ -167,18 +169,32 @@ class HttpMcpClient:
         wait = self.timeout if timeout is None else timeout
         if self._opener:
             return self._opener(self.url, headers, body, wait)
-        import urllib.error
-        import urllib.request
-
-        req = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        try:
-            with opener.open(req, timeout=wait) as resp:
-                raw_headers = {k.lower(): v for k, v in resp.headers.items()}
-                return resp.status, raw_headers, resp.read()
-        except urllib.error.HTTPError as e:
-            raw_headers = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
-            return e.code, raw_headers, e.read()
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _McpRedirectHandler(),
+        )
+        current = self.url
+        last_status, last_headers, last_body = 0, {}, b""
+        for _ in range(5):
+            req = urllib.request.Request(current, data=body, headers=headers, method="POST")
+            try:
+                with opener.open(req, timeout=wait) as resp:
+                    raw_headers = {k.lower(): v for k, v in resp.headers.items()}
+                    status, raw, resp_body = resp.status, raw_headers, resp.read()
+            except urllib.error.HTTPError as e:
+                raw_headers = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
+                status, raw, resp_body = e.code, raw_headers, e.read()
+            last_status, last_headers, last_body = status, raw, resp_body
+            if status not in (301, 302, 303, 307, 308):
+                if current != self.url:
+                    self.url = current
+                return status, raw, resp_body
+            location = raw.get("location") or ""
+            nxt = _resolve_redirect(current, location)
+            if not nxt or nxt == current:
+                return status, raw, resp_body
+            current = nxt
+        return last_status, last_headers, last_body
 
     def _rpc(self, method: str, params: dict | None = None, timeout: float | None = None) -> Any:
         req_id = self._id()
@@ -323,6 +339,33 @@ class StdioMcpClient:
                 pass
 
 
-def join_mcp_url(base: str, path: str = "/mcp") -> str:
+class _McpRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep POST, body, Content-Type and Authorization across 307/308."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if code not in (301, 302, 303, 307, 308):
+            return None
+        copied = {k: v for k, v in req.header_items()}
+        return urllib.request.Request(
+            newurl, data=req.data, headers=copied, method=req.get_method(),
+        )
+
+
+def _resolve_redirect(current: str, location: str) -> str:
+    location = (location or "").strip()
+    if not location:
+        return ""
+    return urljoin(current, location)
+
+
+def join_mcp_url(base: str, path: str = "/mcp/") -> str:
+    """Join a Hub base URL to the MCP path and keep a trailing slash on /mcp/."""
     base = (base or "").rstrip("/") + "/"
-    return urljoin(base, path.lstrip("/"))
+    raw_path = path or "/mcp/"
+    joined = urljoin(base, raw_path.lstrip("/"))
+    parsed = urlparse(joined)
+    clean = parsed.path or "/"
+    if clean.rstrip("/") == "/mcp" or raw_path.endswith("/"):
+        if not clean.endswith("/"):
+            clean += "/"
+    return urlunparse(parsed._replace(path=clean))

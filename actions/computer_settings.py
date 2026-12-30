@@ -531,7 +531,12 @@ def _mac_player_state() -> str:
         return ""
 
 
+_MAC_PLAYER_COMMANDS = {"playpause", "next track", "previous track", "pause", "play"}
+
+
 def _mac_player_command(command: str) -> bool:
+    if command not in _MAC_PLAYER_COMMANDS:
+        return False
     script = f'''
     if application "Spotify" is running then
         tell application "Spotify" to {command}
@@ -550,6 +555,24 @@ def _mac_player_command(command: str) -> bool:
         return False
 
 
+def _mac_player_track() -> str:
+    """Current track name, or '' if neither Spotify nor Music is running."""
+    script = '''
+    if application "Spotify" is running then
+        tell application "Spotify" to return name of current track
+    else if application "Music" is running then
+        tell application "Music" to return name of current track
+    else
+        return ""
+    end if
+    '''
+    try:
+        run = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=4)
+        return (run.stdout or "").strip()
+    except Exception:
+        return ""
+
+
 def _media(key: str, playerctl_cmd: str) -> str:
     """Send a media key and say whether playback actually changed."""
     if _OS == "Linux" and shutil.which("playerctl"):
@@ -557,24 +580,42 @@ def _media(key: str, playerctl_cmd: str) -> str:
         return outcome.unverified("computer_settings", "playerctl was sent; this player did not report back",
                                   wanted=playerctl_cmd)
     if _OS == "Darwin":
-        before = _mac_player_state()
-        posted = _post_macos_media_key(_NX_MEDIA.get(key, 16))
         command = {"playpause": "playpause", "nexttrack": "next track",
                    "prevtrack": "previous track", "stop": "pause"}.get(key, "playpause")
-        if not posted:
-            posted = _mac_player_command(command)
+        before = _mac_player_state()
+        before_track = _mac_player_track() if before else ""
+        used = ""
+        # Spotify and Music answer AppleScript even when this process cannot
+        # post HID media keys. CGEventPost returns without error when macOS
+        # drops the event, so a posted key is never treated as proof.
+        if before:
+            if _mac_player_command(command):
+                used = "applescript"
+            elif _post_macos_media_key(_NX_MEDIA.get(key, 16)):
+                used = "media-key"
+        else:
+            if _post_macos_media_key(_NX_MEDIA.get(key, 16)):
+                used = "media-key"
+            elif _mac_player_command(command):
+                used = "applescript"
         time.sleep(0.25)
         after = _mac_player_state()
+        after_track = _mac_player_track() if after else ""
         if before and after and before != after:
-            return outcome.done("computer_settings", wanted=key, player_state=after, verified=True)
-        if key in ("nexttrack", "prevtrack") and posted and after:
+            return outcome.done("computer_settings", wanted=key, player_state=after,
+                                verified=True, via=used or None)
+        if (key in ("nexttrack", "prevtrack") and before_track and after_track
+                and before_track != after_track):
+            return outcome.done("computer_settings", wanted=key, track=after_track,
+                                verified=True, via=used or None)
+        if key in ("nexttrack", "prevtrack") and used and after:
             return outcome.unverified("computer_settings",
-                                      "the track key was sent; the player did not report a new state",
-                                      wanted=key, player_state=after)
+                                      "the track command was sent; the player did not report a new track",
+                                      wanted=key, player_state=after, via=used)
         return outcome.unverified(
             "computer_settings",
-            "the media key was sent, but playback could not be confirmed",
-            wanted=key, posted=posted)
+            "playback could not be confirmed after the media command",
+            wanted=key, via=used or "none")
     pyautogui.press(key)
     return outcome.unverified("computer_settings", "the media key was sent; playback was not read back",
                               wanted=key)
@@ -1024,6 +1065,11 @@ _REPEATABLE = {"zoom_in", "zoom_out", "next_tab", "prev_tab", "go_back", "go_for
                "page_up", "page_down", "undo", "redo", "enter", "escape", "close_tab",
                "new_tab", "media_next", "media_previous"}
 
+_MEDIA_ACTIONS = {
+    "media_play_pause", "play_pause_media", "media_next", "next_track",
+    "media_previous", "previous_track", "media_stop",
+}
+
 
 def _normalise(text: str) -> str:
     return (text or "").strip().lower().replace("-", "_").replace(" ", "_")
@@ -1330,12 +1376,13 @@ def computer_settings(
             times = _number(value)
         times = max(1, min(20, times or 1))
 
+    last = None
     try:
         if action in _STEP_ACTIONS:
-            func(step)
+            last = func(step)
         else:
             for i in range(times):
-                func()
+                last = func()
                 if i + 1 < times:
                     time.sleep(0.08)
     except Exception as e:
@@ -1417,11 +1464,11 @@ def computer_settings(
         return outcome.done("computer_settings", wanted=action,
                             **{kind: now}, changed_by=step, verified=True)
 
-    if action in ("media_play_pause", "play_pause_media", "media_next", "next_track",
-                  "media_previous", "previous_track", "media_stop"):
-        result = func()
-        return result or outcome.unverified("computer_settings", "media key sent; playback not confirmed",
-                                            wanted=action)
+    if action in _MEDIA_ACTIONS:
+        if isinstance(last, str) and last:
+            return last
+        return outcome.unverified("computer_settings", "media key sent; playback not confirmed",
+                                  wanted=action)
 
     return outcome.done("computer_settings", wanted=action,
                         times=times if times > 1 else None)

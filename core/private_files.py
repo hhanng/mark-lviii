@@ -23,13 +23,26 @@ def write_private(path: Path, text: str) -> None:
 
 def secure_runtime_files(base: Path) -> None:
     """Create Mochi.log as 0600 and tighten existing logs, memory, and DBs."""
-    log = base / "Mochi.log"
+    logs = [base / "Mochi.log"]
     try:
-        if not log.exists():
-            log.write_text("", encoding="utf-8")
-        chmod_private(log)
-    except OSError:
+        from core.runtime_log import default_log_path
+        extra = default_log_path()
+        if extra not in logs:
+            logs.append(extra)
+    except Exception:
         pass
+    for log in logs:
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            if not log.exists():
+                log.write_text("", encoding="utf-8")
+            chmod_private(log)
+            for i in (1, 2):
+                rotated = log.with_name(log.name + f".{i}")
+                if rotated.exists():
+                    chmod_private(rotated)
+        except OSError:
+            pass
     for folder in (base / "memory", base / "logs", base / "config"):
         if not folder.is_dir():
             continue

@@ -117,8 +117,7 @@ class JarvisUI:
 
     @muted.setter
     def muted(self, v: bool):
-        if v != self._win._muted:
-            self._win._toggle_mute()
+        self._win._set_muted(bool(v), source="api")
 
     @property
     def current_file(self) -> str | None:
@@ -163,6 +162,14 @@ class JarvisUI:
     @on_audio_device_change.setter
     def on_audio_device_change(self, cb):
         self._win.on_audio_device_change = cb
+
+    @property
+    def on_mic_mute(self):
+        return getattr(self._win, "on_mic_mute", None)
+
+    @on_mic_mute.setter
+    def on_mic_mute(self, cb):
+        self._win.on_mic_mute = cb
 
     def show_confirm(self, title: str, detail: str) -> None:
         """Thread-safe: raise the irreversible-action gate. Called from action
