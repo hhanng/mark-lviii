@@ -222,7 +222,7 @@ def _entry(section: str, spoken: str) -> dict | None:
             from memory.memory_manager import get_vault
             vault = get_vault(create_if_missing=False)
             if vault is not None:
-                hints = vault.find_person_contact_hints(spoken)
+                hints = vault.distinct_person_contacts(spoken)
                 if len(hints) == 1 and hints[0].get("contact_name"):
                     hint = hints[0]
                     return {
@@ -520,6 +520,21 @@ def _resolve_for_send(contact: str, uncertain: bool = False):
         if not person or not verified_handle(str(person.get("handle") or "")):
             return None, outcome.ask("imessage", "which group chat, with its exact name?")
         return person, None
+    try:
+        from memory.memory_manager import get_vault
+        vault = get_vault(create_if_missing=False)
+        if vault is not None:
+            distinct = vault.distinct_person_contacts(contact)
+            if len(distinct) > 1:
+                names = ", ".join(
+                    f"{h.get('title')} → {h.get('contact_name')}" for h in distinct[:6]
+                )
+                return None, outcome.ask(
+                    "imessage",
+                    f"several people notes match '{contact}'. Which contact? {names}",
+                )
+    except Exception:
+        pass
     entry = _entry("people", contact)
     nickname_only = bool(entry) and contact.casefold() != str(entry.get("name") or "").casefold()
     lookup = (entry.get("search") or entry.get("name") or contact) if entry else contact
@@ -621,6 +636,14 @@ def _send(contact: str, text: str = "", attachment_path: str = "", summary_label
     if err:
         return err
 
+    prepared = {"body": text, "translated": False, "original": text, "error": ""}
+    if text:
+        from core.text_language import prepare_outgoing_text
+        prepared = prepare_outgoing_text(contact, text, resolved_name=str(person.get("name") or ""))
+        if prepared.get("error"):
+            return outcome.failed("imessage", prepared["error"])
+        text = prepared["body"]
+
     def run() -> str:
         params = {
             "recipient_handle": person["handle"],
@@ -653,7 +676,9 @@ def _send(contact: str, text: str = "", attachment_path: str = "", summary_label
         detail = f"file: {attachment_path}"
     else:
         detail = text
-    readback = f"Gửi cho {person['name']} ({person['handle']}): {detail}"
+    if prepared.get("translated"):
+        detail = f"{text} (translated from: {prepared.get('original')})"
+    readback = f"Send to {person['name']} ({person['handle']}): {detail}"
     names = _hub_tools()
     send_tool = _owner_send_tool(names)
     if commanded and send_tool and not attachment_path:
@@ -688,7 +713,7 @@ def _send(contact: str, text: str = "", attachment_path: str = "", summary_label
                     _rpc(tool, {"draft_id": int(held["draft_id"])})
                 elif tool:
                     _rpc(tool, {"recipient_handle": person["handle"]})
-                return f"Đã hủy, chưa gửi cho {person['name']} ({person['handle']})."
+                return f"Cancelled. Nothing was sent to {person['name']} ({person['handle']})."
 
             return cancel_window.start("imessage", readback, commit, cancel)
 
@@ -874,6 +899,11 @@ def imessage(parameters: dict, player=None) -> str:
             person, err = _resolve_person(contact)
             if err:
                 return err
+            from core.text_language import prepare_outgoing_text
+            prepared = prepare_outgoing_text(contact, text, resolved_name=str(person.get("name") or ""))
+            if prepared.get("error"):
+                return outcome.failed("imessage", prepared["error"])
+            text = prepared["body"]
             try:
                 _rpc("voice_get_profile", {"contact": person["name"]})
             except Exception:
@@ -881,9 +911,12 @@ def imessage(parameters: dict, player=None) -> str:
             res = _rpc("draft_create", {
                 "recipient_handle": person["handle"], "recipient_name": person["name"],
                 "chat_id": person["chat_id"], "body": text, "reason": "drafted by Mochi"})
+            extra = ""
+            if prepared.get("translated"):
+                extra = f" Translated from: {prepared.get('original')}. Show this English text to the owner."
             return outcome.done("imessage", drafted=True, to=person["name"],
                                 draft_id=res.get("id"), body=text,
-                                note="NOT sent. Ask the user, then call send only after they say yes.")
+                                note="NOT sent. Ask the user, then call send only after they say yes." + extra)
         elif action == "tools":
             from core.imessage_hub import discovered_tools, mode
             tools = discovered_tools()

@@ -16,7 +16,8 @@ Whenever Han Han says something about Mochi, update the "Context" section below 
 - Mochi's code and notes are unified in `~/projects/ai-agents/mochi`, and the GitHub repo was renamed to `hhanng/mochi` (2026-12-29).
 - Han Han is female (she/her), not male; never address her as "anh" (2026-12-29).
 - Mic & camera must be Mac-only (`MacBook Air Microphone` + `FaceTime HD Camera`): no iPhone Continuity Mic/Camera and no phone dashboard `/ws/phone-audio` relay (2026-12-29).
-- Mochi must speak English ONLY by default, even when Han Han speaks Vietnamese, unless Han Han explicitly asks Mochi to speak Vietnamese (2026-12-29).
+- Mochi must speak English ONLY by default, even when Han Han speaks Vietnamese, unless Han Han explicitly asks Mochi to speak Vietnamese (2026-12-29). Switch back to English when asked, and every new session starts in English. Config key: `reply_language` (default `en`).
+- Outgoing texts Mochi drafts or sends default to English (2026-12-30). Per-recipient overrides live only in the local vault, not in the repo: `text_language: en` always English and translates Vietnamese dictation faithfully while keeping names; `text_language: match` sends in the language spoken. A group chat is English if any member is `en`. When Mochi translates, the confirmation/cancel window must show the translated text.
 
 ### Sending GIFs and files over iMessage (2026-12-29)
 

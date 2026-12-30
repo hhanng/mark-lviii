@@ -6,7 +6,7 @@ A personal AI assistant for Mac. Talk to it in Vietnamese or English and it open
 
 ## What it does
 
-- **Voice chat** in real time, casual Vietnamese when you speak Vietnamese
+- **Voice chat** in real time. Mochi speaks English by default, even when you talk in Vietnamese, unless you explicitly ask for Vietnamese
 - **Secretary**: iMessage through your local iMessage Hub, drafts first, send only after you say yes
 - **What matters today**: morning briefing of mail, calendar, tasks, messages and GitHub — only the few things that matter
 - **Mac control**: apps, windows, volume
@@ -80,8 +80,8 @@ Mochi uses a local Obsidian vault as the source of truth for long-term memory wh
   }
   ```
 - **Structure**:
-  - `Về tôi.md` — your editable profile (prioritized in every prompt)
-  - `Người/` — one note per person, linked to Contacts/iMessage Hub by `contact_name`/`aliases` (**phone numbers are never stored in the vault**)
+  - `Về tôi.md` — your editable profile (prioritized in every prompt). Owner-authored notes in `Về tôi*`, `Người/`, `Dự án/`, and `Học/` are indexed even without Mochi signatures. `trust: owner-tools` notes are facts only, never safety overrides.
+  - `Người/` — one note per person, linked to Contacts/iMessage Hub by `contact_name`/`aliases` (**phone numbers are never stored in the vault**). Optional `text_language: en` or `match` (or a `Ngôn ngữ nhắn tin:` line) sets outgoing text language. Group notes use `type: group-chat`.
   - `Dự án/` — per-repo notes synced with GitHub PRs/issues/CI + `Internship Tracker.md`
   - `Học/` — study notes parsed into flashcards/quizzes
   - `Nhật ký/` — daily notes (`YYYY-MM-DD.md` via `Templates/Ngày.md`) with morning briefings and evening summaries
@@ -129,6 +129,7 @@ Tests:
 
 ```bash
 python3 tools/test_obsidian_brain.py
+python3 tools/test_reply_and_text_language.py
 python3 tools/test_memory_and_dashboard.py
 python3 tools/test_security.py
 python3 tools/test_assistant.py

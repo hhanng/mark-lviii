@@ -83,7 +83,7 @@ def briefing(parameters: dict, player=None) -> str:
                     pass
             offers = "; ".join(o["label"] for o in built.get("offers") or [])
             return (outcome.untrusted("briefing", text)
-                    + f"\nSpeak this in casual Vietnamese (m/t). Only these items. "
+                    + f"\nSpeak this in English unless the owner asked for Vietnamese this session. Only these items. "
                     f"Offers: {offers or 'none'}. Notification: {note}. "
                     "Do the offer only after the user says yes.")
 
@@ -134,7 +134,7 @@ TOOL = {
         "then says only the 2-4 things that matter, each with its source. Skips promo and "
         "repeats. today/now/morning/midday = run it. Ends by offering next actions; "
         "do = carry one out after the user's yes (offer=remind|track|calendar|draft_reply). "
-        "acted/dismiss = learn what he cared about. Speak casual Vietnamese."
+        "acted/dismiss = learn what he cared about. Speak English by default."
     ),
     "tier": "core",
     "behavior": "NON_BLOCKING",
