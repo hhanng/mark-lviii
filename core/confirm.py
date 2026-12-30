@@ -18,13 +18,13 @@ THE DESIGN HERE
     The confirmation token is issued by the *interface*, never by the model:
 
       1. An action calls `request(...)` with a callable that does the real work.
-      2. This module hands the UI a banner with CONFIRM / CANCEL and returns
+      2. This module hands the UI a banner that shows what is asked and returns
          IMMEDIATELY with a sentence for the model to say out loud.
-      3. If — and only if — the user presses CONFIRM, the UI calls `resolve()`,
-         which runs the stored callable off the Qt thread.
-      4. Or the user says yes. main.py passes what the MICROPHONE heard to
-         `voice_turn()`; the model has no way to call it. The yes counts only as
-         the whole reply to the question, right after the assistant asked it.
+      3. The user says yes. There is no button (the owner's choice, 2026-12-29).
+         main.py passes what the MICROPHONE heard to `voice_early()` and
+         `voice_turn()`; the model has no way to call them. The yes counts only as
+         the whole reply to the question, after the assistant asked it.
+      4. `resolve()` then runs the stored callable on its own thread.
 
     Nothing blocks. The model keeps talking while the banner is up, so this
     costs no latency at all; in fact it is cheaper than the old gate, which
@@ -67,10 +67,17 @@ class _Pending:
     # Spoken answers: asking -> armed (question was spoken) -> lapsed (the talk moved on).
     voice:     str = "asking"
     spoken:    bool = False
+    injected:  bool = False   # the app made the assistant speak about something else
+    same:      str = ""   # what was asked for, however the caller words the detail
 
 
 _pending: Optional[_Pending] = None
 _lock = threading.Lock()
+
+# (same, time) of the last accepted step. On hearing the yes the model often
+# calls the tool once more; without this that call would ask, and send, again.
+_accepted: Optional[tuple[str, float]] = None
+_ACCEPTED_SECONDS = 20.0
 
 # Set once at startup by main.py. Signature: (title, detail) -> None for show,
 # and () -> None for hide. Both are marshalled onto the Qt thread by the UI.
@@ -107,13 +114,15 @@ def request(key: str, title: str, detail: str, run: Callable[[], str],
             report: Optional[Callable[[str], None]] = None,
             on_cancel: Optional[Callable[[], None]] = None,
             always: Optional[Callable[[], None]] = None,
-            on_behalf: bool = False) -> str:
+            on_behalf: bool = False,
+            same: str = "") -> str:
     """Park an irreversible action behind the on-screen gate.
 
     `report(result)` receives what `run` returned once it ran; `on_cancel()`
     is called when it is cancelled, expires or cannot be asked. `always` and
     `on_behalf` are accepted for plugins written for Torvis: here every such
-    step is simply asked, as a plain confirmation.
+    step is simply asked, as a plain confirmation. `same` identifies the request
+    for already().
 
     Returns the sentence the tool should hand back to the model — phrased as an
     instruction so the assistant asks the user out loud in their own language,
@@ -127,16 +136,17 @@ def request(key: str, title: str, detail: str, run: Callable[[], str],
         return (f"I cannot confirm '{title}' right now because the interface is "
                 f"not available, so I have not done it.")
 
+    if not same:
+        same = "|".join((key, title, detail))
+    if report is None and on_cancel is None:    # those callers wait for an answer
+        repeat = already(same)
+        if repeat:
+            return repeat
+
     with _lock:
-        p = _pending
-        if (p and p.voice == "armed" and time.monotonic() - p.at <= TIMEOUT_SECONDS
-                and (p.key, p.title, p.detail) == (key, title, detail)):
-            # The model called again on hearing the yes. Replacing the question
-            # here would throw that yes away.
-            return "[CONFIRMATION_PENDING] Already asked; the app is handling the user's answer."
         _pending = _Pending(key=key, title=title, detail=detail,
                             run=run, at=time.monotonic(),
-                            report=report, on_cancel=on_cancel)
+                            report=report, on_cancel=on_cancel, same=same)
 
     try:
         _show_cb(title, detail)
@@ -149,24 +159,40 @@ def request(key: str, title: str, detail: str, run: Callable[[], str],
     _log(f"SYS: Awaiting confirmation — {title}")
     return (
         f"[CONFIRMATION_PENDING] NOT done yet. {title}. Content: {detail}\n"
-        f"Now say in the user's own language exactly who or what this affects and the "
-        f"content (word for word for a message, a short summary for a long task), then "
-        f"ask for a yes. The app hears the yes itself and does it: do NOT call this tool "
-        f"again on a yes, and do not claim it is done until you are told the result. If "
+        f"Now ask for a yes in ONE short sentence in the user's own language: who or what "
+        f"this affects and the content (word for word for a message, a short summary for a "
+        f"long task). Then stop talking: the microphone is closed while you speak. "
+        f"The app hears the yes itself and does it: do NOT call this tool again on a yes, and do not claim it is done until you are told the result. If "
         f"they want a change, call the tool again with the new content."
     )
 
 
-def resolve(accepted: bool) -> None:
-    """Called by the UI when the user presses CONFIRM or CANCEL.
+def already(same: str) -> Optional[str]:
+    """The reply for a repeated call of a step that was just asked or accepted,
+    else None. Call it before slow work, such as making a GIF again."""
+    with _lock:
+        now = time.monotonic()
+        if _accepted and _accepted[0] == same and now - _accepted[1] <= _ACCEPTED_SECONDS:
+            return ("[CONFIRMED] The user already said yes and the app is doing it now. Do NOT ask again, "
+                    "do NOT call this tool again, and do not say it is pending. You will be told the result.")
+        p = _pending
+        if p and p.same == same and p.voice == "armed" and now - p.at <= TIMEOUT_SECONDS:
+            return ("[CONFIRMATION_PENDING] Already asked; the app is handling the user's answer. "
+                    "Do not ask again.")
+    return None
 
-    Runs the stored callable on a worker thread — this is invoked from the Qt
-    thread, and shutting the machine down from inside a button handler would
-    freeze the interface on its way out."""
-    global _pending
+
+def resolve(accepted: bool) -> None:
+    """Run or drop the waiting step: a spoken answer, or the banner timing out.
+
+    Runs the stored callable on a worker thread, so neither the Qt thread nor the
+    event loop is held up by it."""
+    global _pending, _accepted
 
     with _lock:
         p, _pending = _pending, None
+        if p and p.same and accepted and time.monotonic() - p.at <= TIMEOUT_SECONDS:
+            _accepted = (p.same, time.monotonic())
 
     if _hide_cb:
         try:
@@ -237,7 +263,7 @@ def pending_since() -> Optional[float]:
 
 # ── Spoken answers ───────────────────────────────────────────────────────────
 # Diacritics are kept on purpose: without them "đừng" (don't) reads as "đúng" (right).
-_YES = set("ok okay oke okê okie yes yeah yep yup sure confirm confirmed approve send go do "
+_YES = set("ok okay oke okê okie yes yeah yea yep yup sure confirm confirmed approve send sent go do "
            "ừ ừa ừm ờ đồng đúng được gửi làm chạy duyệt chốt xác".split())
 _FILLER = set("đi nha nhé nhá luôn rồi mochi ơi it please now ahead that đó đấy á giùm giúp tao "
               "mình em ý nhận vậy right".split())
@@ -264,11 +290,35 @@ def note_spoken() -> None:
             _pending.spoken = True
 
 
+def note_injected() -> None:
+    """The app itself gave the assistant something to say (news, a finished job)."""
+    with _lock:
+        if _pending is not None:
+            _pending.injected = True
+
+
 def voice_lapse() -> None:
-    """The question was cut off or the talk moved on: only the button counts now."""
+    """The question was cut off or the talk moved on: it has to be asked again."""
     with _lock:
         if _pending is not None:
             _pending.voice = "lapsed"
+
+
+def new_utterance() -> None:
+    """The user started saying something new: the same request may be meant again."""
+    global _accepted
+    with _lock:
+        _accepted = None
+
+
+def voice_early(heard: str) -> None:
+    """A plain yes or no counts once the user stops talking, instead of after the
+    assistant has finished its whole reply to it. Anything else waits for voice_turn()."""
+    with _lock:
+        ready = (_pending is not None and _pending.voice == "armed"
+                 and time.monotonic() - _pending.at <= TIMEOUT_SECONDS)
+    if ready and spoken_answer(heard) is not None:
+        voice_turn(heard, "")
 
 
 def voice_turn(heard: str, spoke: str) -> None:
@@ -285,9 +335,13 @@ def voice_turn(heard: str, spoke: str) -> None:
             return
         answer = spoken_answer(heard) if heard else None
         if answer is None:
-            if heard or spoke:
+            # More of the same reply, or one stray word from the room, does not
+            # move the talk on. A real sentence or another announcement does.
+            if len(heard.split()) > 1 or (spoke and not heard and p.injected):
                 p.voice = "lapsed"
+                print("[Confirm] the talk moved on; the question must be asked again")
             return
+    print(f"[Confirm] heard {'yes' if answer else 'no'} ({state})")
     if answer is False:
         resolve(False)
         return

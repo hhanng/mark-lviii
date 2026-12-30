@@ -670,8 +670,8 @@ class ConfirmBanner(_HudOverlay):
 
     The old confirmation was a tool parameter the model filled in itself, which
     means it confirmed its own shutdown requests. This is the interface asking,
-    and the answer travels from a human finger to core/confirm.py without the
-    model in the loop. Nothing blocks while it is up: the assistant keeps
+    and the answer travels from the microphone to core/confirm.py without the
+    model in the loop. There is no button: the owner answers by voice only. Nothing blocks while it is up: the assistant keeps
     talking, so this costs no latency — unlike the old gate, which spent two
     tool round trips on every power command."""
 
@@ -712,37 +712,18 @@ class ConfirmBanner(_HudOverlay):
             dtl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
             lay.addWidget(dtl)
 
-        row = QHBoxLayout(); row.setSpacing(8)
+        hint = QLabel("Say “yes” or “no” when the question ends.")
+        hint.setWordWrap(True)
+        hint.setFont(hud_font(9, QFont.Weight.Bold))
+        hint.setStyleSheet(f"color: {C.ACC}; background: transparent;")
+        lay.addWidget(hint)
 
-        yes = QPushButton("▸  CONFIRM")
-        yes.setFixedHeight(32)
-        yes.setFont(hud_font(9, QFont.Weight.Bold))
-        yes.setCursor(Qt.CursorShape.PointingHandCursor)
-        yes.setStyleSheet(f"""
-            QPushButton {{ background: transparent; color: {C.ACC};
-                border: 1px solid {C.ACC}; border-radius: 9px; }}
-            QPushButton:hover {{ background: rgba(255,107,0,40); }}
-        """)
-        yes.clicked.connect(lambda: self.answered.emit(True))
-        row.addWidget(yes)
-
-        no = QPushButton("CANCEL")
-        no.setFixedHeight(32)
-        no.setFont(hud_font(9))
-        no.setCursor(Qt.CursorShape.PointingHandCursor)
-        no.setStyleSheet(f"""
-            QPushButton {{ background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 9px; }}
-            QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
-        """)
-        no.clicked.connect(lambda: self.answered.emit(False))
-        row.addWidget(no)
-        lay.addLayout(row)
-
-        # Default focus on CANCEL: if someone hits Enter without reading, the
-        # safe answer wins.
-        no.setDefault(True)
-        no.setFocus()
+        # Nobody can press it away, so it leaves when the question expires.
+        from core.confirm import TIMEOUT_SECONDS
+        expiry = QTimer(self)
+        expiry.setSingleShot(True)
+        expiry.timeout.connect(lambda: self.answered.emit(False))
+        expiry.start(int(TIMEOUT_SECONDS * 1000))
 
 
 class AudioDeviceOverlay(_HudOverlay):

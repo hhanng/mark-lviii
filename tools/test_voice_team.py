@@ -19,7 +19,7 @@ confirm.bind(lambda *_: None, lambda: None, say=said.append)
 
 
 def ask(detail="hi"):
-    ran.clear(); said.clear()
+    ran.clear(); said.clear(); confirm.new_utterance()
     return confirm.request("k", "Send to Nam", detail, lambda: ran.append(detail) or "sent")
 
 
@@ -44,14 +44,16 @@ ask(); read_back(); confirm.voice_turn("ok", ""); assert settle() == ["hi"] and 
 confirm.voice_turn("ok", ""); assert settle() == ["hi"], "one yes must run once"
 ask(); confirm.voice_turn("ok", ""); assert settle() == [], "a yes before the question was spoken"
 ask(); read_back(); confirm.voice_turn("đừng", ""); assert settle() == [] and not confirm.pending_title()
-ask(); read_back(); confirm.voice_turn("", "Claude xong rồi, xem không?"); confirm.voice_turn("ok", "")
+ask(); read_back(); confirm.note_injected(); confirm.voice_turn("", "Claude xong rồi, xem không?"); confirm.voice_turn("ok", "")
 assert settle() == [] and "NOT done" in said[0], "a yes to a different question"
 ask(); read_back(); confirm.voice_turn("đổi giờ khác", "ok"); confirm.voice_turn("ok", ""); assert settle() == []
 ask(); read_back(); confirm.voice_lapse(); confirm.voice_turn("ok", ""); assert settle() == []
 ask(); read_back(); ask("hi"); confirm.voice_turn("ok", ""); assert settle() == ["hi"], "same call keeps the yes"
 ask(); read_back(); ask("other"); confirm.voice_turn("ok", ""); assert settle() == [], "new content needs a new yes"
 ask(); read_back(); confirm._pending.at -= 91; confirm.voice_turn("ok", ""); assert settle() == []
-ask(); confirm.resolve(True); assert settle() == ["hi"], "the button still works"
+ask(); confirm.resolve(True); assert settle() == ["hi"]
+ask(); read_back(); confirm.voice_turn("", "Gửi nha?"); confirm.voice_early("yes"); assert settle() == ["hi"], "the question came in two parts"
+ask(); read_back(); confirm.voice_turn("hả", "Gửi nha?"); confirm.voice_early("yes"); assert settle() == ["hi"], "one stray word"
 
 with tempfile.TemporaryDirectory() as tmp:
     root = ai_team.PROJECTS = Path(tmp).resolve()
@@ -108,6 +110,20 @@ time.sleep(0.1); assert approved == [], "nothing may be approved before the yes"
 read_back(); confirm.voice_turn("đừng gửi", ""); time.sleep(0.1); assert approved == []
 imessage.imessage({"action": "send", "contact": "+12145550100", "text": "hi"})
 read_back(); confirm.voice_turn("ok gửi đi", ""); time.sleep(0.1); assert approved == [7]
+
+# A yes counts at once, and the model sending again neither asks nor sends twice.
+approved.clear()
+imessage._rpc = lambda action, *_a, **_k: {"id": 7} if action == "draft_create" else {}
+again = {"action": "send", "contact": "+12145550100", "text": "again"}
+imessage.imessage(again); confirm.voice_early("ok"); time.sleep(0.1)
+assert approved == [], "a yes before the question was spoken"
+read_back()
+assert "Already asked" in imessage.imessage(again)
+confirm.voice_early("ok đổi thành"); time.sleep(0.1); assert approved == [], "not a plain yes"
+confirm.voice_early("Sent."); time.sleep(0.1); assert approved == [7]
+assert "[CONFIRMED]" in imessage.imessage(again)
+confirm.new_utterance()
+assert "NOT done yet" in imessage.imessage(again), "asking for it again later asks again"
 imessage._rpc = real_rpc
 
 print("all passed")

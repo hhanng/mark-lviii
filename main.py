@@ -355,6 +355,10 @@ def _load_system_prompt() -> str:
 
 _CTRL_RE = re.compile(r"<ctrl\d+>", re.IGNORECASE)
 
+# A yes or no is acted on this long after its last transcript chunk. Longer than
+# the pause that ends a turn (silence_ms, 550), so "ok, but..." is not cut short.
+_ANSWER_SETTLE = 0.8
+
 # Transcript chunks shorter than this may legitimately repeat ("evet, evet"),
 # so only longer ones are treated as duplicates.
 _REPEAT_MIN = 12
@@ -1991,6 +1995,10 @@ class JarvisLive:
         print("[JARVIS] 👂 Recv started")
         out_buf, in_buf = [], []
 
+        def _early_answer(buf: list, n: int) -> None:
+            if buf is in_buf and len(buf) == n and not self._interrupted:
+                confirm_gate.voice_early(" ".join(buf))
+
         try:
             while True:
                 async for response in self.session.receive():
@@ -2050,8 +2058,12 @@ class JarvisLive:
                         if sc.input_transcription and sc.input_transcription.text:
                             txt = _clean_transcript(sc.input_transcription.text)
                             if txt:
+                                if not in_buf:
+                                    confirm_gate.new_utterance()
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
+                                asyncio.get_running_loop().call_later(
+                                    _ANSWER_SETTLE, _early_answer, in_buf, len(in_buf))
 
                         if sc.turn_complete:
                             if self._turn_done_event:
@@ -2819,6 +2831,7 @@ class JarvisLive:
                     _orig_send = session.send_client_content
 
                     async def _send_and_arm(*a, **kw):
+                        confirm_gate.note_injected()
                         result = await _orig_send(*a, **kw)
                         self._arm_stall()
                         return result
