@@ -107,14 +107,16 @@ class _RedirectMcp(BaseHTTPRequestHandler):
         return
 
     def do_POST(self):
+        # Drain the body before any response, including the 307. On macOS a
+        # close with unread bytes resets the client (ConnectionResetError).
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b""
         type(self).hits.append(self.path)
         if self.path == "/mcp":
             self.send_response(307)
             self.send_header("Location", "/mcp/")
             self.end_headers()
             return
-        n = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(n)
         type(self).last_auth = self.headers.get("Authorization") or ""
         type(self).last_ctype = self.headers.get("Content-Type") or ""
         req = json.loads(raw.decode("utf-8"))

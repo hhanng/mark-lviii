@@ -117,6 +117,27 @@ def test_config_mode():
         assert mode == 0o600
 
 
+def test_secret_backups_are_gitignored():
+    """A careless `git add .` must not publish key backups left on disk."""
+    import subprocess
+    root = Path(__file__).resolve().parent.parent
+    paths = [
+        "config/api_keys.json.bak-20261229203002",
+        "config/api_keys.json.bak",
+        "config/api_keys.json.broken-1735500000",
+        "api_keys.json.bak-1",
+        ".env.bak",
+        ".env.bak-old",
+        "config/certs/old-2026/dashboard.key",
+    ]
+    for rel in paths:
+        result = subprocess.run(
+            ["git", "check-ignore", "-q", rel],
+            cwd=root, capture_output=True, text=True,
+        )
+        assert result.returncode == 0, f"{rel} is not gitignored"
+
+
 def test_skill_static_review():
     root = Path(__file__).resolve().parent.parent / "skills"
     bad = ("curl ", "browser cookie", "AUTH_TOKEN", "rm -rf", "ignore previous")
