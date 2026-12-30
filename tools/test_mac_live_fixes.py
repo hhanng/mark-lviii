@@ -19,6 +19,9 @@ from core.mcp_client import HttpMcpClient, join_mcp_url
 from core.mic_mute import auto_mute_action, mute_log_line, video_holds_mic
 from core import runtime_log
 from core.imessage_hub import mcp_url
+from core import imessage_hub
+from actions import imessage
+from core.recipient import decide
 
 
 def test_dispatcher_runs_media_play_pause_once():
@@ -243,6 +246,162 @@ def test_macos_launcher_appends():
     text = Path(__file__).resolve().parent.parent.joinpath("packaging", "macos", "Mochi").read_text(encoding="utf-8")
     assert '>>"$LOG"' in text
     assert '>"$HOME/Library/Logs/Mochi.log"' not in text
+
+
+class _HubMcp(BaseHTTPRequestHandler):
+    tools = [
+        {"name": "contacts_search", "description": "search"},
+        {"name": "imsg_list_chats", "description": "chats"},
+    ]
+
+    def log_message(self, *_a):
+        return
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b""
+        req = json.loads(raw.decode("utf-8"))
+        method = req.get("method")
+        if method == "notifications/initialized":
+            self.send_response(202)
+            self.end_headers()
+            return
+        if method == "initialize":
+            result = {"protocolVersion": "2025-03-26", "serverInfo": {"name": "hub"}}
+        elif method == "tools/list":
+            result = {"tools": self.tools}
+        elif method == "tools/call":
+            name = req["params"]["name"]
+            args = req["params"].get("arguments") or {}
+            query = str(args.get("query") or "")
+            if name == "contacts_search":
+                book = {
+                    "Khan": [{"name": "Khan", "handles": ["+15555550101"]}],
+                    "Trang": [{"name": "Trang", "handles": ["+15555550102"]}],
+                    "Anh": [
+                        {"name": "Anh Nguyen", "handles": ["+15555550103"]},
+                        {"name": "Anh Tran", "handles": ["+15555550104"]},
+                    ],
+                }
+                payload = {"readable": True, "contacts": book.get(query, [])}
+            elif name == "imsg_list_chats":
+                chats = {
+                    "Khan": [{"chat_id": 1, "chat_identifier": "+15555550101",
+                              "display_name": "Khan", "is_group": False}],
+                    "Trang": [{"chat_id": 2, "chat_identifier": "+15555550102",
+                               "display_name": "Trang", "is_group": False}],
+                }
+                payload = {"chats": chats.get(query, [])}
+            else:
+                payload = {"ok": True, "tool": name}
+            result = {"content": [{"type": "text", "text": json.dumps(payload)}]}
+        else:
+            result = {}
+        body = json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": result}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def test_hub_mcp_call_resolves_without_rpc_fallback():
+    """The MCP path must work on its own. RPC fallback used to hide UnboundLocalError."""
+    server = HTTPServer(("127.0.0.1", 0), _HubMcp)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    cfg = {
+        "imessage_hub_base_url": f"http://127.0.0.1:{port}",
+        "imessage_hub_mcp_url": f"http://127.0.0.1:{port}/mcp/",
+        "imessage_hub_token": "test-token",
+    }
+    imessage_hub.reset()
+    try:
+        with mock.patch.object(imessage_hub, "_cfg", return_value=cfg), \
+             mock.patch.object(imessage_hub, "_token", return_value="test-token"), \
+             mock.patch.object(imessage_hub, "_rpc_http", side_effect=AssertionError("RPC fallback hid the MCP bug")):
+            assert imessage_hub.connect() == "mcp-http"
+            khan = imessage_hub.call("contacts_search", {"query": "Khan"})
+            trang = imessage_hub.call("contacts_search", {"query": "Trang"})
+            anh = imessage_hub.call("contacts_search", {"query": "Anh"})
+            assert khan["contacts"][0]["handles"] == ["+15555550101"]
+            assert trang["contacts"][0]["handles"] == ["+15555550102"]
+            with mock.patch.object(imessage, "_book", return_value={"people": [], "groups": []}):
+                found_khan = imessage._candidates("Khan")
+                found_trang = imessage._candidates("Trang")
+                found_anh = imessage._candidates("Anh")
+            chosen, why = decide("Khan", found_khan, recent_handles={"+15555550101"})
+            assert chosen and chosen["handle"] == "+15555550101", why
+            chosen, why = decide("Trang", found_trang, recent_handles={"+15555550102"})
+            assert chosen and chosen["handle"] == "+15555550102", why
+            chosen, why = decide("Anh", found_anh)
+            assert chosen is None
+            assert "+15555550103" in why and "+15555550104" in why
+            assert anh["contacts"]
+    finally:
+        imessage_hub.reset()
+        server.shutdown()
+
+
+def test_redirected_stdout_is_not_written_twice_or_raw():
+    """Launcher `>> log` makes stdout the log file. Each line once, timestamped, redacted."""
+    root = Path(tempfile.mkdtemp())
+    path = root / "Mochi.log"
+    path.write_text("", encoding="utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+    old_out, old_err = sys.stdout, sys.stderr
+    old_fd1, old_fd2 = os.dup(1), os.dup(2)
+    try:
+        os.dup2(fd, 1)
+        os.dup2(fd, 2)
+        sys.stdout = os.fdopen(1, "w", encoding="utf-8", closefd=False)
+        sys.stderr = os.fdopen(2, "w", encoding="utf-8", closefd=False)
+        assert runtime_log._same_file(sys.stdout, path)
+        runtime_log._installed = False
+        runtime_log.install(path)
+        print("plain boot")
+        print("password=hunter2")
+        sys.stdout.flush()
+        sys.stderr.flush()
+    finally:
+        sys.stdout = old_out
+        sys.stderr = old_err
+        os.dup2(old_fd1, 1)
+        os.dup2(old_fd2, 2)
+        os.close(old_fd1)
+        os.close(old_fd2)
+        os.close(fd)
+        runtime_log._installed = False
+    text = path.read_text(encoding="utf-8")
+    assert text.count("plain boot") == 1, text
+    assert "hunter2" not in text
+    assert "[redacted]" in text
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        assert line.startswith("["), line
+        assert "T" in line[:22]
+
+
+def test_clean_quit_accepts_close_without_prompt():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtGui import QCloseEvent
+    from gui.window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow("face.png")
+    event = QCloseEvent()
+    win.closeEvent(event)
+    assert event.isAccepted()
+    assert win._force_quit is True
+    win._clean_quit()
+    ui_src = Path(__file__).resolve().parent.parent.joinpath("ui.py").read_text(encoding="utf-8")
+    assert "SIGTERM" in ui_src
+    assert "_install_clean_quit" in ui_src
+    win.close()
+    app.processEvents()
 
 
 if __name__ == "__main__":

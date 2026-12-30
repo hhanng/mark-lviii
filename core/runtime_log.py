@@ -94,9 +94,12 @@ class _LogWriter:
 
     def write(self, data) -> int:
         text = data if isinstance(data, str) else str(data)
-        if self.console is not None:
+        # Console copies are redacted too. A missed same-file check must never
+        # put a raw secret on the log, and a terminal should not show one either.
+        safe = redact(text) if text else text
+        if self.console is not None and not _same_file(self.console, self.path):
             try:
-                self.console.write(text)
+                self.console.write(safe)
             except Exception:
                 pass
         with _lock:
@@ -106,17 +109,41 @@ class _LogWriter:
                 self._emit(line + "\n")
         return len(text)
 
+    def _reopen_after_rotate(self) -> None:
+        try:
+            if self._fh:
+                self._fh.close()
+        except Exception:
+            pass
+        rotate_if_needed(self.path, self.max_bytes)
+        self._open()
+        # The launcher's original stdout fd still points at the renamed inode
+        # after rotate. Point fd 1/2 at the new log so leftover writers do not
+        # keep filling the backup, and so a later same-file check still matches.
+        try:
+            fd = self._fh.fileno()
+            for target_fd in (1, 2):
+                try:
+                    if os.fstat(target_fd).st_ino == os.stat(self.path.with_name(self.path.name + ".1")).st_ino:
+                        os.dup2(fd, target_fd)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
     def _emit(self, line: str) -> None:
         try:
             if self._fh is None or self._fh.closed:
                 self._open()
-            if self.path.exists() and self.path.stat().st_size >= self.max_bytes:
+            elif self.path.exists():
                 try:
-                    self._fh.close()
-                except Exception:
-                    pass
-                rotate_if_needed(self.path, self.max_bytes)
-                self._open()
+                    # Rotated out from under us: the open handle is the backup.
+                    if os.fstat(self._fh.fileno()).st_ino != self.path.stat().st_ino:
+                        self._reopen_after_rotate()
+                except OSError:
+                    self._reopen_after_rotate()
+            if self.path.exists() and self.path.stat().st_size >= self.max_bytes:
+                self._reopen_after_rotate()
             self._fh.write(stamp_line(line))
             self._fh.flush()
         except Exception:
@@ -147,7 +174,9 @@ class _LogWriter:
     def fileno(self) -> int:
         if self.console is not None:
             return self.console.fileno()
-        raise OSError("log writer has no console fileno")
+        if self._fh is not None:
+            return self._fh.fileno()
+        raise OSError("log writer has no fileno")
 
     @property
     def encoding(self):
@@ -158,14 +187,19 @@ class _LogWriter:
 
 
 def _same_file(stream, path: Path) -> bool:
+    """True when `stream` is already the log file (launcher `>>` redirect).
+
+    Compare device and inode. macOS `/dev/fd` and Linux `/proc/self/fd` are
+    not reliable across the MochiRuntime launcher, and a missed match writes
+    every line twice: once raw through the redirected fd, once timestamped.
+    """
     try:
         fd = stream.fileno()
-        return os.path.samefile(f"/dev/fd/{fd}", path)
+        left = os.fstat(fd)
+        right = os.stat(path)
+        return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
     except Exception:
-        try:
-            return Path(os.readlink(f"/proc/self/fd/{stream.fileno()}")).resolve() == path.resolve()
-        except Exception:
-            return False
+        return False
 
 
 def install(path: Path | None = None, max_bytes: int = _MAX_BYTES) -> Path:

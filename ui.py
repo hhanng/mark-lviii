@@ -109,7 +109,24 @@ class JarvisUI:
             self._app.setWindowIcon(QIcon(str(icon)))
         self._win = MainWindow(face_path)
         self.root = _RootShim(self._app)
+        self._app.setQuitOnLastWindowClosed(True)
         self._win.show()
+        self._install_clean_quit()
+
+    def _install_clean_quit(self) -> None:
+        """SIGTERM (and a launcher stop) quit the HUD without a dialog."""
+        import signal
+
+        def _term(*_args):
+            try:
+                self._win._quit_sig.emit()
+            except Exception:
+                pass
+
+        try:
+            signal.signal(signal.SIGTERM, _term)
+        except Exception:
+            pass
 
     @property
     def muted(self) -> bool:
