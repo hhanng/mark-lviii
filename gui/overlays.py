@@ -1227,7 +1227,7 @@ class MemoryOverlay(_HudOverlay):
                 txt.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
                 line.addWidget(txt, 1)
 
-                meta = QLabel(f"{r['category'][:4]} · {r['updated'] or '—'}")
+                meta = QLabel(f"{r['category'][:4]} · {(r['updated'] or '—')[:10]}")
                 meta.setFont(hud_font(7))
                 meta.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
                 line.addWidget(meta)

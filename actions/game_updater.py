@@ -946,8 +946,23 @@ def game_updater(parameters: dict, player=None, speak=None) -> str:
 
     results = []
 
-    if action == "schedule":        return _schedule_daily_update(hour=hour, minute=minute)
+    if action == "schedule":
+        from core import confirm
+        return confirm.request(
+            key="game_updater_schedule",
+            title=f"Schedule daily game updates at {hour:02d}:{minute:02d}",
+            detail=f"Install system scheduler for {hour:02d}:{minute:02d}",
+            run=lambda: _schedule_daily_update(hour=hour, minute=minute),
+        )
     if action == "cancel_schedule": return _cancel_scheduled_update()
+    if shutdown:
+        from core import confirm
+        return confirm.request(
+            key="game_updater_shutdown",
+            title="Update games and shut down the Mac when finished",
+            detail=f"platform={platform}, game={game_name or 'all'}, shutdown_when_done=True",
+            run=lambda: game_updater({**p, "shutdown_when_done": False}, player=player, speak=speak),
+        )
     if action == "schedule_status": return _get_schedule_status()
 
     if action == "list":

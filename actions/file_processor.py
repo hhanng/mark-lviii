@@ -81,9 +81,15 @@ def _file_size_str(path: Path) -> str:
     return f"{size/1024**3:.1f} GB"
 
 def _output_path(src: Path, suffix: str, new_ext: str = None) -> Path:
-    ext  = new_ext or src.suffix
-    name = f"{src.stem}_{suffix}{ext}"
-    return src.parent / name
+    import re as _re
+    from core import secguard
+    safe_suffix = _re.sub(r"[^A-Za-z0-9_-]+", "_", str(suffix or "out"))
+    raw_ext = new_ext or src.suffix
+    safe_ext = "." + _re.sub(r"[^A-Za-z0-9]+", "", str(raw_ext).lstrip(".")) if raw_ext else ""
+    out = src.parent / f"{src.stem}_{safe_suffix}{safe_ext}"
+    if secguard.is_protected_write_path(out):
+        raise PermissionError(f"Access denied (protected output path): {out}")
+    return out
 
 def _process_image(path: Path, action: str, params: dict, speak=None) -> str:
     try:
@@ -354,7 +360,8 @@ def _process_data(path: Path, file_type: str, action: str,
         try:
             model    = _gemini_client()
             response = model.generate_content(prompt)
-            return response.text.strip()
+            secguard.note_untrusted_result()
+            return outcome.untrusted("file_processor", response.text.strip())
         except Exception as e:
             return f"AI analysis failed: {e}"
 
@@ -439,7 +446,8 @@ def _process_json(path: Path, action: str, params: dict, speak=None) -> str:
         try:
             model    = _gemini_client()
             response = model.generate_content(prompt)
-            return response.text.strip()
+            secguard.note_untrusted_result()
+            return outcome.untrusted("file_processor", response.text.strip())
         except Exception as e:
             return f"AI processing failed: {e}"
 
@@ -737,10 +745,39 @@ def _process_archive(path: Path, action: str, params: dict, speak=None) -> str:
             return f"List failed: {e}"
 
     if action == "extract":
-        dest = Path(params.get("destination", str(path.parent / path.stem)))
+        from core import secguard
+        dest = Path(params.get("destination", str(path.parent / path.stem))).expanduser().resolve()
+        if secguard.is_protected_write_path(dest):
+            return f"Access denied (protected extract destination): {dest}"
         dest.mkdir(parents=True, exist_ok=True)
         try:
-            shutil.unpack_archive(path, dest)
+            import zipfile, tarfile
+            ext = path.suffix.lower()
+            if ext == ".zip":
+                with zipfile.ZipFile(path) as z:
+                    for info in z.infolist():
+                        # Reject symlinks (Unix mode 0o120000) and path traversal
+                        if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                            return f"Extract blocked: archive contains symlink '{info.filename}'"
+                        target = (dest / info.filename).resolve()
+                        try:
+                            target.relative_to(dest)
+                        except ValueError:
+                            return f"Extract blocked (Zip Slip): '{info.filename}'"
+                    z.extractall(dest)
+            elif ext in (".tar", ".gz", ".bz2", ".xz"):
+                with tarfile.open(path) as t:
+                    for m in t.getmembers():
+                        if m.issym() or m.islnk() or m.name.startswith("/") or ".." in Path(m.name).parts:
+                            return f"Extract blocked (Tar Slip / link): '{m.name}'"
+                        target = (dest / m.name).resolve()
+                        try:
+                            target.relative_to(dest)
+                        except ValueError:
+                            return f"Extract blocked (Tar Slip): '{m.name}'"
+                    t.extractall(dest)
+            else:
+                return f"Unsupported archive format for safe extract: {ext}"
             return f"Extracted to: {dest}"
         except Exception as e:
             return f"Extract failed: {e}"
@@ -775,13 +812,14 @@ def _process_pptx(path: Path, action: str, params: dict, speak=None) -> str:
             model    = _gemini_client()
             prompt   = f"{'Summarize' if action == 'summarize' else 'Analyze'} this presentation:\n{text[:30000]}"
             response = model.generate_content(prompt)
-            return response.text.strip()
+            secguard.note_untrusted_result()
+            return outcome.untrusted("file_processor", response.text.strip())
         except Exception as e:
             return f"AI processing failed: {e}"
 
     return f"Unknown PPTX action: '{action}'. Try: summarize, extract_text, analyze"
 
-from core import outcome
+from core import outcome, secguard
 
 
 def file_processor(parameters: dict, player=None, speak=None) -> str:
@@ -790,6 +828,8 @@ def file_processor(parameters: dict, player=None, speak=None) -> str:
         return "No file path provided."
 
     path = Path(file_path_str)
+    if secguard.is_secret_path(path):
+        return f"Access denied (secret file): {path.name}"
     if not path.exists():
         return f"File not found: {file_path_str}"
     if not path.is_file():
@@ -811,7 +851,8 @@ def file_processor(parameters: dict, player=None, speak=None) -> str:
             model   = _gemini_client()
             prompt  = f"File: {path.name}\nContent preview:\n{content}\n\nTask: {action or instruction or 'Describe what this file contains and what can be done with it.'}"
             response = model.generate_content(prompt)
-            return response.text.strip()
+            secguard.note_untrusted_result()
+            return outcome.untrusted("file_processor", response.text.strip())
         except Exception as e:
             return f"Unknown file type ({path.suffix}). Could not process: {e}"
 

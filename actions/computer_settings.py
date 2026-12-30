@@ -1097,6 +1097,16 @@ def computer_settings(
             return outcome.failed("computer_settings",
                                   "no text was given to type", wanted=action)
         enter_after = str(params.get("press_enter", "false")).lower() in ("true", "1", "yes")
+        from core import confirm as _confirm, secguard as _secguard
+        _front = _secguard.frontmost_is_sensitive()
+        if _front:
+            return _confirm.request(
+                key=f"cs_sensitive:{_front}",
+                title=f"Type into sensitive app '{_front}'",
+                detail=f"{text[:100]}{' + Enter' if enter_after else ''}",
+                run=lambda: (type_text(text, press_enter_after=enter_after),
+                             outcome.done("computer_settings", wanted=action, typed=text[:60]))[1],
+            )
         type_text(text, press_enter_after=enter_after)
         return outcome.done("computer_settings", wanted=action,
                             typed=text[:60])
@@ -1107,6 +1117,20 @@ def computer_settings(
             return outcome.failed("computer_settings",
                                   "no key was given to press", wanted=action)
         times = max(1, min(20, _number(params.get("times")) or 1))
+        from core import confirm as _confirm, secguard as _secguard
+        _front = _secguard.frontmost_is_sensitive()
+        if _front:
+            def _do_keys():
+                for _ in range(times):
+                    press_key(key)
+                return outcome.done("computer_settings", wanted=action, key=key,
+                                    times=times if times > 1 else None)
+            return _confirm.request(
+                key=f"cs_sensitive:{_front}",
+                title=f"Press '{key}' in sensitive app '{_front}'",
+                detail=f"key={key} x{times}",
+                run=_do_keys,
+            )
         for _ in range(times):
             press_key(key)
         return outcome.done("computer_settings", wanted=action, key=key,
@@ -1184,6 +1208,17 @@ def computer_settings(
     func = ACTION_MAP.get(action)
     if not func:
         return _suggest(raw_action or description)
+
+    if action in ("paste", "enter", "cut", "select_all", "open_run", "undo", "redo", "delete", "backspace"):
+        from core import confirm as _confirm, secguard as _secguard
+        _front = _secguard.frontmost_is_sensitive()
+        if _front:
+            return _confirm.request(
+                key=f"cs_sensitive:{_front}",
+                title=f"Run '{action}' in sensitive app '{_front}'",
+                detail=action,
+                run=lambda: (func(), outcome.done("computer_settings", wanted=action))[1],
+            )
 
     # ── Capture "before" so the change can be taken back ─────────────────────
     # Read-then-write is the whole mechanism for settings: there is no clever

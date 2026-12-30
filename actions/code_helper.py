@@ -66,7 +66,10 @@ def _resolve_save_path(output_path: str, language: str) -> Path:
 def _read_file(file_path: str) -> tuple[str, str]:
     if not file_path:
         return "", "No file path provided."
+    from core import secguard
     p = Path(file_path)
+    if secguard.is_secret_path(p):
+        return "", f"Access denied (secret file): {p.name}"
     if not p.exists():
         return "", f"File not found: {file_path}"
     try:
@@ -76,6 +79,9 @@ def _read_file(file_path: str) -> tuple[str, str]:
 
 
 def _save_file(path: Path, content: str) -> str:
+    from core import secguard
+    if secguard.is_protected_write_path(path):
+        return f"Access denied (protected path): {path}"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")

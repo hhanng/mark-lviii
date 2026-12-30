@@ -144,6 +144,15 @@ def request(key: str, title: str, detail: str, run: Callable[[], str],
             return repeat
 
     with _lock:
+        if _pending is not None and time.monotonic() - _pending.at <= TIMEOUT_SECONDS:
+            if _pending.key != key:
+                return (
+                    f"[CONFIRMATION_BUSY] Another confirmation is already waiting: "
+                    f"'{_pending.title}'. Do NOT replace it; wait for the user to answer "
+                    f"or cancel the current one first."
+                )
+        # Same key with new content (e.g. user editing a message) starts fresh and
+        # unarmed (spoken=False), so a yes meant for the old content can never fire it.
         _pending = _Pending(key=key, title=title, detail=detail,
                             run=run, at=time.monotonic(),
                             report=report, on_cancel=on_cancel, same=same)

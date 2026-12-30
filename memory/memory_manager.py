@@ -1,7 +1,7 @@
 import json
 import re
 from datetime import datetime
-from threading import Lock
+from threading import RLock
 from pathlib import Path
 import sys
 
@@ -14,7 +14,7 @@ def get_base_dir() -> Path:
 
 BASE_DIR         = get_base_dir()
 MEMORY_PATH      = BASE_DIR / "memory" / "long_term.json"
-_lock            = Lock()
+_lock            = RLock()   # held across load-change-save, so two savers never lose a fact
 MAX_VALUE_LENGTH = 380
 
 # ── Why there are two very different numbers here ────────────────────────────
@@ -69,6 +69,14 @@ def load_memory() -> dict:
             return _empty_memory()
         except Exception as e:
             print(f"[Memory] ⚠️ Load error: {e}")
+            # The next save would write over it, so keep what is there.
+            try:
+                backup = MEMORY_PATH.with_name(
+                    f"{MEMORY_PATH.name}.broken-{datetime.now():%Y%m%d-%H%M%S}")
+                backup.write_bytes(MEMORY_PATH.read_bytes())
+                backup.chmod(0o600)
+            except OSError:
+                pass
             return _empty_memory()
 
 def _all_entries(memory: dict) -> list[tuple]:
@@ -118,13 +126,24 @@ def _trim_to_limit(memory: dict) -> dict:
 def save_memory(memory: dict) -> None:
     if not isinstance(memory, dict):
         return
+    import os
     memory = _trim_to_limit(memory)
     MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(memory, indent=2, ensure_ascii=False)
     with _lock:
-        MEMORY_PATH.write_text(
-            json.dumps(memory, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        tmp = MEMORY_PATH.with_name(MEMORY_PATH.name + ".tmp")
+        try:
+            tmp.touch(mode=0o600)
+            tmp.chmod(0o600)
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, MEMORY_PATH)
+        except OSError:
+            # Fallback for restricted directory permissions (e.g. cloud service user)
+            MEMORY_PATH.write_text(payload, encoding="utf-8")
+            try:
+                MEMORY_PATH.chmod(0o600)
+            except OSError:
+                pass
 
 
 def _truncate_value(val: str) -> str:
@@ -148,9 +167,10 @@ def _recursive_update(target: dict, updates: dict) -> bool:
                 changed = True
         else:
             new_val  = _truncate_value(str(value["value"] if isinstance(value, dict) else value))
-            entry    = {"value": new_val, "updated": datetime.now().strftime("%Y-%m-%d")}
+            entry    = {"value": new_val, "updated": datetime.now().isoformat(timespec="seconds")}
             existing = target.get(key, {})
-            if not isinstance(existing, dict) or existing.get("value") != new_val:
+            # Always refresh timestamp so re-confirming an important fact bumps it up in prompt priority.
+            if not isinstance(existing, dict) or existing.get("value") != new_val or existing.get("updated") != entry["updated"]:
                 target[key] = entry
                 changed = True
     return changed
@@ -159,9 +179,12 @@ def _recursive_update(target: dict, updates: dict) -> bool:
 def update_memory(memory_update: dict) -> dict:
     if not isinstance(memory_update, dict) or not memory_update:
         return load_memory()
-    memory = load_memory()
-    if _recursive_update(memory, memory_update):
-        save_memory(memory)
+    with _lock:
+        memory  = load_memory()
+        changed = _recursive_update(memory, memory_update)
+        if changed:
+            save_memory(memory)
+    if changed:
         print(f"[Memory] 💾 Saved: {list(memory_update.keys())}")
     return memory
 
@@ -251,7 +274,7 @@ def format_memory_for_prompt(memory: dict | None) -> str:
             rest.append((updated, cat, key, val))
     rest.sort(key=lambda t: t[0], reverse=True)
 
-    used    = sum(len(l) + 1 for l in core_lines)
+    used    = 0      # identity does not count: it used to leave no room for anything new
     shown: dict[str, list[str]] = {}
     overflow: dict[str, list[str]] = {}
 
@@ -326,12 +349,45 @@ def format_memory_for_prompt(memory: dict | None) -> str:
 
 # ── Recall ────────────────────────────────────────────────────────────────────
 
+def _fold_vi(text: str) -> str:
+    import unicodedata
+    s = unicodedata.normalize("NFD", str(text or "").lower())
+    s = "".join(c for c in s if unicodedata.category(c) != "Mn")
+    return s.replace("đ", "d")
+
+
+_VI_SYNONYMS = {
+    "em": ["sister"],
+    "gai": ["sister"],
+    "chi": ["sister"],
+    "chu": ["uncle"],
+    "cau": ["uncle"],
+    "di": ["aunt"],
+    "co": ["aunt"],
+    "ngoai": ["grandmother", "ba_ngoai"],
+    "quy": ["rule", "rules"],
+    "tac": ["rule", "rules"],
+    "luat": ["rule", "rules"],
+    "mon": ["food", "favorite"],
+    "an": ["food", "favorite"],
+    "thich": ["favorite", "preference"],
+    "du": ["project"],
+    "an": ["project", "food"],
+    "nho": ["remember", "note"],
+    "so": ["phone", "number"],
+    "dien": ["phone"],
+    "thoai": ["phone"],
+    "nha": ["family", "home"],
+    "gia": ["family"],
+    "dinh": ["family"],
+}
+
+
 def _score(query_words: list[str], cat: str, key: str, value: str) -> int:
-    """Cheap lexical relevance. No embeddings, no network, no model call - this
-    runs in well under a millisecond, which is the entire point: recall must
-    cost one model round trip, never two."""
-    hay_key = _pretty(key).lower()
-    hay_val = value.lower()
+    """Cheap lexical relevance with Vietnamese accent folding & common synonyms."""
+    hay_key = _fold_vi(_pretty(key))
+    hay_val = _fold_vi(value)
+    hay_cat = _fold_vi(cat)
     score   = 0
     for w in query_words:
         if not w:
@@ -342,7 +398,7 @@ def _score(query_words: list[str], cat: str, key: str, value: str) -> int:
             score += 6
         if w in hay_val:
             score += 3
-        if w in cat:
+        if w in hay_cat:
             score += 1
     return score
 
@@ -353,9 +409,17 @@ def search_memory(query: str, limit: int = 8) -> str:
     An empty query is treated as "show me everything you know", capped - the
     model asks that when the user says "what do you remember about me?"."""
     memory = load_memory()
-    words  = [w for w in re.split(r"[^\w]+", (query or "").lower()) if len(w) > 1]
+    folded_q = _fold_vi(query or "")
+    raw_words = [w for w in re.split(r"[^\w]+", folded_q) if len(w) > 1]
+    expanded = list(raw_words)
+    for w in raw_words:
+        for syn in _VI_SYNONYMS.get(w, ()):
+            if syn not in expanded:
+                expanded.append(syn)
+    words = expanded
 
     rows: list[tuple[int, str, str, str]] = []
+    all_keys: list[str] = []
     for cat, items in memory.items():
         if not isinstance(items, dict):
             continue                     # skip 'sessions', which is a list
@@ -363,13 +427,16 @@ def search_memory(query: str, limit: int = 8) -> str:
             val = _entry_value(entry)
             if not val:
                 continue
+            all_keys.append(_pretty(key))
             s = _score(words, cat, key, val) if words else 1
             if s > 0:
                 rows.append((s, cat, key, val))
 
     if not rows:
-        return (f"Nothing stored about '{query}'." if query
-                else "I have not stored anything about this person yet.")
+        if not query:
+            return "I have not stored anything about this person yet."
+        hint = f" Available keys: {', '.join(all_keys[:40])}" if all_keys else ""
+        return f"Nothing stored matching '{query}'.{hint}"
 
     rows.sort(key=lambda r: (-r[0], r[2]))
     lines = [f"{cat}/{_pretty(key)}: {val}" for _s, cat, key, val in rows[:max(1, limit)]]
@@ -402,6 +469,7 @@ def all_entries_for_ui() -> list[dict]:
     return rows
 
 def remember(key: str, value: str, category: str = "notes") -> str:
+    category = str(category or "").strip().lower()
     valid = {"identity", "preferences", "projects", "relationships", "wishes", "notes"}
     if category not in valid:
         category = "notes"

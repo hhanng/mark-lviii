@@ -99,11 +99,31 @@ def _normalize_url(url: str) -> str:
     if not url:
         return "about:blank"
     if "://" in url:
-        return url
-    # No dot at all → assume .com  (e.g. "instagram" → "instagram.com")
-    if "." not in url:
-        url = url + ".com"
-    return "https://" + url
+        scheme = url.split("://", 1)[0].lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(f"Blocked URL scheme '{scheme}://'; only http and https are allowed.")
+        final = url
+    else:
+        if ":" in url.split("/", 1)[0]:
+            prefix, rest = url.split(":", 1)
+            if prefix.isalpha() and not rest.split("/", 1)[0].isdigit():
+                raise ValueError(f"Blocked URL scheme '{prefix}:'; only http and https are allowed.")
+        if "." not in url:
+            url = url + ".com"
+        final = "https://" + url
+    from urllib.parse import urlparse
+    import ipaddress
+    host = (urlparse(final).hostname or "").lower()
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost"):
+        raise ValueError(f"Blocked local host '{host}' in browser_control.")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+            raise ValueError(f"Blocked local/link-local IP '{host}' in browser_control.")
+    except ValueError as e:
+        if "Blocked" in str(e):
+            raise
+    return final
 
 
 def _user_agent() -> str:
@@ -931,8 +951,10 @@ class _BrowserSession:
     async def get_text(self) -> str:
         page = await self._get_page()
         try:
+            from core import outcome, secguard
             text = await page.inner_text("body")
-            return text[:4_000]
+            secguard.note_untrusted_result()
+            return outcome.untrusted("browser_control", text[:4_000])
         except Exception as e:
             return f"Could not get page text: {e}"
 
@@ -1021,8 +1043,11 @@ class _BrowserSession:
     async def screenshot(self, path: str = None) -> str:
         page = await self._get_page()
         try:
-            save_path = path or str(Path.home() / "Desktop" / "jarvis_screenshot.png")
-            await page.screenshot(path=save_path, full_page=False)
+            from core import secguard
+            save_path = Path(path).expanduser() if path else (Path.home() / "Desktop" / "jarvis_screenshot.png")
+            if secguard.is_protected_write_path(save_path):
+                return f"Access denied (protected path): {save_path}"
+            await page.screenshot(path=str(save_path), full_page=False)
             return f"Screenshot saved: {save_path}"
         except Exception as e:
             return f"Screenshot error: {e}"

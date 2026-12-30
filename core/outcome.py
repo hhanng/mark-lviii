@@ -119,17 +119,22 @@ def unverified(action: str, reason: str, /, **facts: Any) -> str:
     )
 
 
-def failed(action: str, reason: str, /, **facts: Any) -> str:
+def failed(action: str, reason: str, /, *, recoverable: bool = False, **facts: Any) -> str:
     """It did not happen.
 
     `reason` is for the user, through the model, so write it as a cause a
     person can act on — "no running application matches that name" rather than
     "returncode 1".
     """
-    return _line(FAILED, action, {**facts, "reason": reason}) + (
+    tail = (
+        " -- This attempt failed. If a different argument or ONE safe fallback tool "
+        "can solve the user's request without side effects, try that alternative before "
+        "reporting failure. Do not claim any part of it succeeded."
+        if recoverable else
         " -- This did NOT happen. Tell the user so in their own language, with "
         "the reason. Do not claim any part of it succeeded."
     )
+    return _line(FAILED, action, {**facts, "reason": reason}) + tail
 
 
 def started(action: str, /, **facts: Any) -> str:

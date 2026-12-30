@@ -256,9 +256,11 @@ def _apply(path: Path) -> str:
             return ""
 
         if _OS == "Darwin":
-            script = ('tell application "System Events" to tell every desktop '
-                      f'to set picture to POSIX file "{path}"')
-            result = subprocess.run(["osascript", "-e", script],
+            script = ('on run argv\n'
+                      'tell application "System Events" to tell every desktop '
+                      'to set picture to POSIX file (item 1 of argv)\n'
+                      'end run')
+            result = subprocess.run(["osascript", "-e", script, str(path)],
                                     capture_output=True, text=True,
                                     encoding="utf-8", errors="replace",
                                     timeout=20)

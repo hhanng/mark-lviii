@@ -11,6 +11,7 @@ except ImportError:
     _SEND2TRASH = False
 
 from core.undo import push_undo
+from core import outcome, secguard
 
 _OS = platform.system()  # "Windows" | "Darwin" | "Linux"
 
@@ -230,8 +231,8 @@ def create_file(path: str, name: str = "", content: str = "") -> str:
     try:
         base   = _resolve_path(path)
         target = (base / name) if name else base
-        if not _is_safe_path(target):
-            return f"Access denied: {target}"
+        if not _is_safe_path(target) or secguard.is_protected_write_path(target):
+            return f"Access denied (protected path): {target}"
         target.parent.mkdir(parents=True, exist_ok=True)
         existed = target.exists()
         previous = None
@@ -252,8 +253,8 @@ def create_folder(path: str, name: str = "") -> str:
     try:
         base   = _resolve_path(path)
         target = (base / name) if name else base
-        if not _is_safe_path(target):
-            return f"Access denied: {target}"
+        if not _is_safe_path(target) or secguard.is_protected_write_path(target):
+            return f"Access denied (protected path): {target}"
         already = target.exists()
         target.mkdir(parents=True, exist_ok=True)
         # Only offer to undo a folder we actually made. "mkdir -p" on something
@@ -270,8 +271,8 @@ def delete_file(path: str, name: str = "") -> str:
     try:
         base   = _resolve_path(path)
         target = (base / name) if name else base
-        if not _is_safe_path(target):
-            return f"Access denied: {target}"
+        if not _is_safe_path(target) or secguard.is_protected_write_path(target):
+            return f"Access denied (protected path): {target}"
         if not target.exists():
             return f"Not found: {target.name}"
 
@@ -316,13 +317,15 @@ def move_file(path: str, name: str = "", destination: str = "") -> str:
             return f"Source not found: {src.name}"
         if dst is None:
             return "No destination specified."
-        if not _is_safe_path(src):
+        if not _is_safe_path(src) or secguard.is_protected_write_path(src):
             return f"Access denied (source): {src}"
-        if not _is_safe_path(dst):
+        if not _is_safe_path(dst) or secguard.is_protected_write_path(dst):
             return f"Access denied (destination): {dst}"
 
         if dst.is_dir():
             dst = dst / src.name
+        if secguard.is_protected_write_path(dst):
+            return f"Access denied (destination): {dst}"
 
         dst.parent.mkdir(parents=True, exist_ok=True)
         origin = src.resolve()
@@ -345,19 +348,25 @@ def copy_file(path: str, name: str = "", destination: str = "") -> str:
             return f"Source not found: {src.name}"
         if dst is None:
             return "No destination specified."
-        if not _is_safe_path(src):
+        if not _is_safe_path(src) or secguard.is_protected_write_path(src):
             return f"Access denied (source): {src}"
-        if not _is_safe_path(dst):
+        if not _is_safe_path(dst) or secguard.is_protected_write_path(dst):
             return f"Access denied (destination): {dst}"
 
         if dst.is_dir():
             dst = dst / src.name
+        if secguard.is_protected_write_path(dst):
+            return f"Access denied (destination): {dst}"
 
         dst.parent.mkdir(parents=True, exist_ok=True)
 
         if src.is_dir():
-            shutil.copytree(str(src), str(dst))
+            def _ignore_secrets(dirpath, names):
+                return [n for n in names if secguard.is_secret_path(Path(dirpath) / n)]
+            shutil.copytree(str(src), str(dst), symlinks=True, ignore=_ignore_secrets)
         else:
+            if secguard.is_secret_path(src):
+                return f"Access denied (secret file): {src.name}"
             shutil.copy2(str(src), str(dst))
 
         # The undo for a copy is deleting the copy — never the original.
@@ -382,7 +391,7 @@ def rename_file(path: str, name: str = "", new_name: str = "") -> str:
     try:
         base     = _resolve_path(path)
         target   = (base / name) if name else base
-        if not _is_safe_path(target):
+        if not _is_safe_path(target) or secguard.is_protected_write_path(target):
             return f"Access denied: {target}"
         if not target.exists():
             return f"Not found: {target.name}"
@@ -390,6 +399,8 @@ def rename_file(path: str, name: str = "", new_name: str = "") -> str:
             return "No new name provided."
 
         new_path = target.parent / new_name
+        if not _is_safe_path(new_path) or secguard.is_protected_write_path(new_path):
+            return f"Access denied (protected destination): {new_path}"
         if new_path.exists():
             return f"A file named '{new_name}' already exists here."
 
@@ -407,8 +418,8 @@ def read_file(path: str, name: str = "", max_chars: int = 4000) -> str:
     try:
         base   = _resolve_path(path)
         target = (base / name) if name else base
-        if not _is_safe_path(target):
-            return f"Access denied: {target}"
+        if not _is_safe_path(target) or secguard.is_secret_path(target):
+            return f"Access denied (protected or secret file): {target.name}"
         if not target.exists():
             return f"File not found: {target.name}"
         if not target.is_file():
@@ -417,7 +428,8 @@ def read_file(path: str, name: str = "", max_chars: int = 4000) -> str:
         content = target.read_text(encoding="utf-8", errors="ignore")
         if len(content) > max_chars:
             content = content[:max_chars] + f"\n\n[Truncated — {len(content)} total chars]"
-        return content
+        secguard.note_untrusted_result()
+        return outcome.untrusted("file_controller", content)
 
     except Exception as e:
         return f"Could not read file: {e}"
@@ -428,8 +440,8 @@ def write_file(path: str, name: str = "", content: str = "",
     try:
         base   = _resolve_path(path)
         target = (base / name) if name else base
-        if not _is_safe_path(target):
-            return f"Access denied: {target}"
+        if not _is_safe_path(target) or secguard.is_protected_write_path(target):
+            return f"Access denied (protected path): {target}"
         target.parent.mkdir(parents=True, exist_ok=True)
 
         # Snapshot before writing. None means "did not exist", which is a
