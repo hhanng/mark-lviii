@@ -154,6 +154,20 @@ AVAILABLE_VOICES = ["Charon", "Puck", "Kore", "Fenrir", "Aoede"]
 DEFAULT_VOICE    = "Charon"
 
 
+def get_reply_language() -> str:
+    """Spoken reply language default. English unless the owner set Vietnamese."""
+    raw = str(load_api_keys().get("reply_language", "en") or "en").strip().lower()
+    if raw in {"vi", "vie", "vietnamese", "tiếng việt", "tieng viet"}:
+        return "vi"
+    return "en"
+
+
+@_locked
+def save_reply_language(language: str) -> None:
+    cleaned = str(language or "").strip().lower()
+    _patch_config(reply_language="vi" if cleaned in {"vi", "vie", "vietnamese"} else "en")
+
+
 def get_voice() -> str:
     """Return the configured Live voice, falling back to the default if unset
     or if the stored value is not a voice we recognise."""

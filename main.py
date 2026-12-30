@@ -53,7 +53,7 @@ from ui import JarvisUI
 from memory.memory_manager import (
     load_memory, remember, update_memory, format_memory_for_prompt,
     save_session_summary, pop_last_session,
-    search_memory, set_trim_notifier,
+    search_memory, set_trim_notifier, log_obsidian_startup,
 )
 
 # The file-backed tools (open_app, web_search, browser_control, …) are no longer
@@ -699,6 +699,11 @@ class JarvisLive:
         self._proactive        = ProactiveEngine()
         self._last_user_speech = time.monotonic()  # updated on every user utterance
         self._session_log: list[str] = []          # conversation turns for end-of-session summary
+        try:
+            from core.reply_language import reset_session
+            reset_session()
+        except Exception:
+            pass
 
         self._enhanced_live = True  # proactive audio; auto-disabled if the server rejects it
         self._tuned_live    = True  # turn-taking / media / thinking knobs; same fallback
@@ -1088,7 +1093,7 @@ class JarvisLive:
                 return
             await self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text":
-                    "[BRIEFING] Say this digest in casual Vietnamese, short, only what matters. "
+                    "[BRIEFING] Say this digest in English unless the owner asked for Vietnamese this session, short, only what matters. "
                     "Offer the next actions. Do not call tools unless the user says yes.\n" + text}]},
                 turn_complete=True,
             )
@@ -1159,8 +1164,8 @@ class JarvisLive:
             return
         self._mute_hint_spoken = True
         self.plugin_say(
-            "Tell the user in one short sentence, in the language they have been "
-            "speaking, that the microphone is muted so you cannot hear them, and "
+            "Tell the user in one short sentence, in English unless they asked for "
+            "Vietnamese this session, that the microphone is muted so you cannot hear them, and "
             "that they can press F4 or tap MIC MUTED to turn it back on. "
             f"(mute source: {source or 'unknown'})"
         )
@@ -1603,6 +1608,13 @@ class JarvisLive:
         parts = [time_ctx, identity_ctx]
         if mem_str:
             parts.append(mem_str)
+        speech_lang = "en-US"
+        try:
+            from core.reply_language import language_prompt_block, speech_language_code
+            parts.append(language_prompt_block())
+            speech_lang = speech_language_code()
+        except Exception:
+            pass
         parts.append(sys_prompt)
 
         cfg = dict(
@@ -1638,7 +1650,8 @@ class JarvisLive:
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(
                         voice_name=get_voice()
                     )
-                )
+                ),
+                language_code=speech_lang,
             ),
         )
         if self._enhanced_live:
@@ -2268,6 +2281,14 @@ class JarvisLive:
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
+                                try:
+                                    from core.reply_language import note_utterance
+                                    switched = note_utterance(full_in)
+                                    if switched:
+                                        self.ui.write_log(f"SYS: Reply language is now {switched}.")
+                                        self.request_reconnect(keep_context=True, reason="reply language")
+                                except Exception:
+                                    pass
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "user",
@@ -2480,7 +2501,11 @@ class JarvisLive:
             e = identity.get(k, {})
             return (e.get("value", "") if isinstance(e, dict) else str(e)).strip()
 
-        lang = DEFAULT_LANGUAGE
+        try:
+            from core.reply_language import spoken_name
+            lang = spoken_name()
+        except Exception:
+            lang = DEFAULT_LANGUAGE
         name = _val("name")
         time_str = datetime.now().strftime("%H:%M")
 
@@ -3335,6 +3360,10 @@ def main():
         secure_runtime_files(BASE_DIR)
     except Exception:
         pass
+    try:
+        log_obsidian_startup()
+    except Exception as e:
+        print(f"[Obsidian] startup log failed: {e}")
     ui = JarvisUI("face.png")
     holder: dict = {}
 

@@ -168,7 +168,7 @@ def request(key: str, title: str, detail: str, run: Callable[[], str],
     _log(f"SYS: Awaiting confirmation — {title}")
     return (
         f"[CONFIRMATION_PENDING] NOT done yet. {title}. Content: {detail}\n"
-        f"Now ask for a yes in ONE short sentence in the user's own language: who or what "
+        f"Now ask for a yes in ONE short sentence in English unless he asked for Vietnamese: who or what "
         f"this affects and the content (word for word for a message, a short summary for a "
         f"long task). Then stop talking: the microphone is closed while you speak. "
         f"The app hears the yes itself and does it: do NOT call this tool again on a yes, and do not claim it is done until you are told the result. If "

@@ -160,6 +160,27 @@ def obsidian_brain(parameters: dict, player=None) -> str:
             max_cards = max(1, min(12, int(p.get("limit") or 8)))
             return _study_quiz(vault, topic, max_cards, player=player)
 
+        if action == "vault_doctor":
+            vault = _get_vault_or_fail(create_if_missing=False)
+            scan = vault.vault_doctor_scan()
+            report = vault.format_vault_doctor_report(scan)
+            apply = bool(p.get("apply") or p.get("confirm") or str(p.get("text") or "").strip().lower() in {"apply", "merge", "yes"})
+            if not apply:
+                return report
+            if not (scan.get("people_duplicates") or scan.get("unsigned_duplicate_facts")):
+                return report
+
+            def _do_merge() -> str:
+                return vault.apply_vault_doctor_merges(scan)
+
+            return confirm.request(
+                key="obsidian_vault_doctor",
+                title="Apply vault doctor merges",
+                detail=report[:240],
+                run=_do_merge,
+                same="vault_doctor|apply",
+            )
+
         if action == "internship_list":
             vault = _get_vault_or_fail(create_if_missing=False)
             rows = vault.list_internships()
@@ -296,7 +317,8 @@ TOOL = {
         "read/triage untrusted Inbox/ notes & attachments into trusted notes with source attribution "
         "(always asks confirmation; never files into Về tôi or Quy tắc), run study flashcards/quizzes "
         "from Học/, sync GitHub PRs/issues to Dự án/ (stored as untrusted data), and update/list "
-        "the Internship Tracker."
+        "the Internship Tracker, and vault_doctor (lists duplicate people notes and unsigned "
+        "duplicate facts, proposes merges, and changes files only after the owner confirms)."
     ),
     "tier": "core",
     "parameters": {
@@ -315,6 +337,7 @@ TOOL = {
                     "sync_github",
                     "internship_update",
                     "internship_list",
+                    "vault_doctor",
                 ],
             },
             "query": {"type": "STRING"},
@@ -335,6 +358,7 @@ TOOL = {
             "link": {"type": "STRING"},
             "limit": {"type": "INTEGER"},
             "include_inbox": {"type": "BOOLEAN"},
+            "apply": {"type": "BOOLEAN", "description": "For vault_doctor: request confirmation to apply proposed merges"},
         },
         "required": ["action"],
     },
