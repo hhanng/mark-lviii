@@ -382,7 +382,8 @@ def upsert_shift(
     When an existing shift is replaced, any tracked evening-before reminder for
     the old shift is cancelled automatically; if cancellation succeeds and
     ``reschedule_reminder`` is True, a new reminder is scheduled for the edited
-    shift at the same reminder time.
+    shift at the same reminder time. Saving an identical shift again leaves its
+    reminder untouched.
     """
     root = resolve_vault_root(vault_root)
     today_str = datetime.now().strftime("%Y-%m-%d")
@@ -421,7 +422,9 @@ def upsert_shift(
                 remove_index = same_day[0]
         if remove_index is not None:
             old = existing.pop(remove_index)
-            replaced_old.append(old)
+            unchanged = (old.start, old.end) == (shift.start, shift.end)
+            if not (unchanged and reschedule_reminder):
+                replaced_old.append(old)
             new = replace(shift, note=shift.note or old.note)
         existing.append(new)
         saved[0] = new

@@ -576,6 +576,7 @@ def test_shift_cancel_failure_keeps_tracking_and_reports_honestly(vault: Path):
     with mock.patch("actions.reminder.cancel_reminder", return_value=False):
         edit_out = act_shifts.work_shifts({"action": "edit", "phrase": "2030-02-02 11:00-19:00"})
         assert "Failed to cancel" in edit_out and "Cancelled" not in edit_out
+        assert "no new reminder was set" in edit_out
         assert len(shf_mod._load_tracked_reminders()) == 1
 
         del_out = act_shifts.work_shifts({"action": "remove", "date": "2030-02-02"})
@@ -590,6 +591,24 @@ def test_shift_cancel_failure_keeps_tracking_and_reports_honestly(vault: Path):
         assert "Cancelled" in resched_out and "rescheduled" in resched_out.lower()
         tracked = shf_mod._load_tracked_reminders()
         assert len(tracked) == 1 and "12:00 to 20:00" in tracked[0]["message"]
+
+
+@_with_temp_vault
+def test_saying_the_same_shift_again_keeps_its_reminder(vault: Path):
+    from unittest import mock
+
+    same = {"action": "add", "date": "2030-02-02", "start": "10:00", "end": "18:00"}
+    with mock.patch("actions.reminder.cancel_reminder", return_value=True) as cancel, \
+         mock.patch("actions.reminder.reminder", return_value="Reminder set."):
+        act_shifts.work_shifts({**same, "remind_evening_before": True})
+        for action in ("add", "edit"):
+            out = act_shifts.work_shifts({**same, "action": action})
+            assert "Cancelled" not in out and "Failed" not in out
+        cancel.assert_not_called()
+        assert len(shf_mod._load_tracked_reminders()) == 1
+
+        out = act_shifts.work_shifts({**same, "remind_evening_before": False})
+        assert "Cancelled" in out and shf_mod._load_tracked_reminders() == []
 
 
 @_with_temp_vault

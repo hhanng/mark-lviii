@@ -291,6 +291,10 @@ def test_natural_language_negation_word_boundary_and_alias_guards(tmp: Path, vau
         "Text him in Vietnamese, not in English",
         "Nhân viên dạy bằng tiếng Anh",
         "Textbook is in English",
+        "Don’t text him in English",
+        "He doesn't like texts in English",
+        "He doesn’t reply in English",
+        "Can't reply in English",
     ]
     for line in must_reject:
         assert _infer_natural_text_language_line(line) == "", f"should reject: {line!r}"
@@ -308,12 +312,22 @@ def test_natural_language_negation_word_boundary_and_alias_guards(tmp: Path, vau
         "- Call her mom\n"
         "- Call him back tomorrow\n"
         "- Call her Monday\n"
-        "- Called yesterday about rent\n",
+        "- Called yesterday about rent\n"
+        "- Goes by train to work\n"
+        "- Known as a good cook\n",
     )
     v = ObsidianVault(vault_dir)
     note = v.refresh()[f"{DIR_PEOPLE}/Alex Rivera.md"]
     _contact, aliases = v.person_aliases_from_note(note)
     assert aliases == [], f"ordinary sentences became aliases: {aliases}"
+
+    _write(
+        vault_dir / DIR_PEOPLE / "Sam Rivera.md",
+        "---\ncategory: relationships\nsource: owner\ntrust: trusted\n---\n\n"
+        "# Sam Rivera\n\n- Goes by Sammy\n- Known as Uncle Sam\n",
+    )
+    note = v.refresh()[f"{DIR_PEOPLE}/Sam Rivera.md"]
+    assert v.person_aliases_from_note(note)[1] == ["Sammy", "Uncle Sam"]
 
 
 if __name__ == "__main__":

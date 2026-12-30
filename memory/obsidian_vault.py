@@ -116,14 +116,15 @@ _ALIAS_LINE_RE = re.compile(
 )
 _ALIAS_NATURAL_EXPLICIT_RE = re.compile(
     r"^(?:[-*]\s+)?(?:"
-    r"(?:also\s+called|known\s+as|goes\s+by|nicknamed)\s+"
-    r"|(?:(?:tôi|toi|mình|minh|han han)\s+)?(?:(?:hay|thường|thuong)\s+)?gọi\s+(?:(?:anh|chị|chi|cô|co|chú|chu|dì|di|em|bạn|ban)\s+(?:ấy\s+|ay\s+)?)?là\s+"
+    r"(?:(?:tôi|toi|mình|minh|han han)\s+)?(?:(?:hay|thường|thuong)\s+)?gọi\s+(?:(?:anh|chị|chi|cô|co|chú|chu|dì|di|em|bạn|ban)\s+(?:ấy\s+|ay\s+)?)?là\s+"
     r"|(?:biệt danh|biet danh|tên gọi|ten goi)\s+(?:là|la)\s+"
     r")(.+)$",
     re.IGNORECASE,
 )
-_ALIAS_CALL_PRONOUN_RE = re.compile(
-    r"^(?:[-*]\s+)?(?:(?:i|we)\s+)?call\s+(?:him|her|them)\s+(.+)$",
+# English forms that also occur in ordinary sentences, so the rest must look like a name.
+_ALIAS_NAME_ONLY_RE = re.compile(
+    r"^(?:[-*]\s+)?(?:(?:(?:i|we)\s+)?call\s+(?:him|her|them)"
+    r"|also\s+called|known\s+as|goes\s+by|nicknamed)\s+(.+)$",
     re.IGNORECASE,
 )
 _NON_ALIAS_WORDS = frozenset({
@@ -159,7 +160,7 @@ _TEXT_LANG_CONTEXT_VI_FOLD_RE = re.compile(
     re.IGNORECASE,
 )
 _TEXT_LANG_NEGATION_RE = re.compile(
-    r"(?<!\w)(?:don't|dont|do\s+not|never|not|no|avoid|stop|đừng|không|chớ|tránh)(?!\w)",
+    r"(?<!\w)(?:\w+n't|dont|cannot|never|not|no|avoid|stop|đừng|không|chớ|tránh)(?!\w)",
     re.IGNORECASE,
 )
 _TEXT_LANG_NEGATION_FOLD_RE = re.compile(
@@ -331,7 +332,7 @@ def _infer_natural_text_language_line(line: str) -> str:
 
     Uses whole-word matching and rejects negated or ambiguous sentences.
     """
-    raw = re.sub(r"^[-*#\s]+", "", str(line or "").strip())
+    raw = re.sub(r"^[-*#\s]+", "", str(line or "").replace("’", "'").strip())
     raw = re.sub(r"\s+", " ", raw)
     if not raw or len(raw) > 180:
         return ""
@@ -358,7 +359,7 @@ def _infer_natural_text_language_line(line: str) -> str:
 
 
 def _looks_like_proper_alias(candidate: str) -> bool:
-    """True only when a candidate from 'call him/her/them X' clearly looks like a name."""
+    """True only when the X in 'call him X' or 'goes by X' clearly looks like a name."""
     s = str(candidate or "").strip(" .\"'")
     if not s:
         return False
@@ -1923,7 +1924,7 @@ class ObsidianVault:
                     if part.strip(" .\"'")
                 )
             else:
-                call_m = _ALIAS_CALL_PRONOUN_RE.match(s)
+                call_m = _ALIAS_NAME_ONLY_RE.match(s)
                 if call_m:
                     parts = [
                         part.strip(" .\"'")

@@ -39,18 +39,17 @@ def work_shifts(parameters: dict, player=None) -> str:
             explicit_remind = "remind_evening_before" in p
             want_remind = bool(p.get("remind_evening_before", False))
             rem_report: dict = {}
-            auto_reschedule = (action in ("edit", "update")) and not explicit_remind
             saved, _ = mod.upsert_shift(
                 shift,
                 replace_existing=True,
                 preserve_existing=(action == "add"),
-                reschedule_reminder=auto_reschedule,
+                reschedule_reminder=not explicit_remind,
                 player=player,
                 reminder_report=rem_report,
             )
             rem_msg = ""
             if rem_report.get("failed"):
-                rem_msg = " Failed to cancel the previous evening-before reminder."
+                rem_msg = " Failed to cancel the previous evening-before reminder, so no new reminder was set."
             elif want_remind:
                 rem_time = str(p.get("reminder_time") or "20:00").strip()
                 rem_res = mod.schedule_evening_before_reminder(saved, reminder_time=rem_time, player=player)
