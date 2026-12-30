@@ -68,6 +68,13 @@ def briefing(parameters: dict, player=None) -> str:
                     text = _speak_payload(built)
             note = _notify(text)
             record("briefing", text[:200], notify=note)
+            try:
+                from memory.memory_manager import get_vault
+                vault = get_vault(create_if_missing=False)
+                if vault is not None:
+                    vault.log_morning_briefing(built.get("lines") or [text])
+            except Exception:
+                pass
             if player:
                 try:
                     player.show_content("Hôm nay", "\n".join(built.get("lines") or [text]))

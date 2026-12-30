@@ -163,12 +163,14 @@ def _random_data(data_type: str) -> str:
     return f"random_{data_type}_{random.randint(1000, 9999)}"
 
 def _user_profile() -> dict:
-    """Read identity fields from long-term memory."""
+    """Read identity fields from long-term memory (Obsidian vault or JSON)."""
     try:
-        if _MEMORY_PATH.exists():
-            data     = json.loads(_MEMORY_PATH.read_text(encoding="utf-8"))
-            identity = data.get("identity", {})
-            return {k: v.get("value", "") for k, v in identity.items()}
+        from memory.memory_manager import load_memory
+        identity = load_memory().get("identity", {}) or {}
+        return {
+            k: (v.get("value", "") if isinstance(v, dict) else str(v or ""))
+            for k, v in identity.items()
+        }
     except Exception:
         pass
     return {}
