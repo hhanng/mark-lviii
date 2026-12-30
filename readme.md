@@ -130,6 +130,7 @@ Tests:
 ```bash
 python3 tools/test_obsidian_brain.py
 python3 tools/test_reply_and_text_language.py
+python3 tools/test_vault_real_formats.py
 python3 tools/test_memory_and_dashboard.py
 python3 tools/test_security.py
 python3 tools/test_assistant.py
