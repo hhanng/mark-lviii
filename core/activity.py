@@ -24,6 +24,11 @@ def record(kind: str, detail: str, **extra) -> None:
         with _PATH.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
         try:
+            import os
+            os.chmod(_PATH, 0o600)
+        except OSError:
+            pass
+        try:
             lines = _PATH.read_text(encoding="utf-8").splitlines()
             if len(lines) > _MAX:
                 _PATH.write_text("\n".join(lines[-_MAX:]) + "\n", encoding="utf-8")

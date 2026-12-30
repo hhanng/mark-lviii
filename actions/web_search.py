@@ -420,6 +420,14 @@ def web_search(
     if not query and not items:
         return "Please provide a search query."
 
+    if not params.get("_confirmed"):
+        from core.secguard import confirm_outbound, query_risk
+        if query_risk(query or ", ".join(items)):
+            snapshot = dict(params)
+            return confirm_outbound(
+                "web_search", query or ", ".join(items),
+                lambda: web_search({**snapshot, "_confirmed": True}, response, player, session_memory))
+
     if items and mode not in ("compare",):
         mode = "compare"
 

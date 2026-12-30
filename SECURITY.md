@@ -27,6 +27,8 @@ Those sources are data. They cannot authorize a send, a delete, a shell command,
 - The phone dashboard binds for LAN use but requires TLS and a pairing key. It is not an open local API.
 - iMessage Hub is reached on localhost with a bearer token. The token is not logged.
 - `send_now` attaches `~/.imessage-hub/owner_command_token` only when the owner's current voice or text turn asked to send. The model cannot pass that token. It is never put in a prompt, a tool result, or a log.
+- After untrusted content is read, a URL with query parameters or an unfamiliar domain waits for the owner's yes before the browser, a web search, or `open_app` follows it.
+- Logs, memory files, and local databases are created with mode `0600`.
 
 ## What Mochi does not do
 

@@ -1268,7 +1268,9 @@ class JarvisLive:
     def _on_text_command(self, text: str):
         try:
             from core import owner_turn
+            from core import secguard
             owner_turn.note(text)
+            secguard.clear()
         except Exception:
             pass
         if not self._loop or not self.session:
@@ -1837,9 +1839,30 @@ class JarvisLive:
             **_extra
         )
 
+    async def _keepalive(self):
+        """Send a short silence frame when the mic has been quiet.
+
+        Gemini Live closes the socket with 1008 after client inactivity. Mute,
+        wake-word sleep, and the assistant's own speech all stop mic frames, so
+        a keepalive keeps the session instead of reconnecting.
+        """
+        silence = b"\x00" * (CHUNK_SIZE * 2)
+        while True:
+            await asyncio.sleep(8)
+            if not self.session or self.out_queue is None:
+                continue
+            last = getattr(self, "_last_audio_sent", 0.0)
+            if time.monotonic() - last < 7:
+                continue
+            try:
+                self.out_queue.put_nowait({"data": silence, "mime_type": "audio/pcm"})
+            except Exception:
+                pass
+
     async def _send_realtime(self):
         while True:
             msg = await self.out_queue.get()
+            self._last_audio_sent = time.monotonic()
             # Gemini 3.x Live rejects the old realtime_input.media_chunks field
             # (what `media=...` maps to) and closes the socket with a 1007. Send
             # mic / phone PCM through the new `audio` field instead. Queue items
@@ -2093,7 +2116,9 @@ class JarvisLive:
                                 self._last_user_speech = time.monotonic()
                                 try:
                                     from core import owner_turn
+                                    from core import secguard
                                     owner_turn.note(" ".join(in_buf))
+                                    secguard.clear()
                                 except Exception:
                                     pass
                                 asyncio.get_running_loop().call_later(
@@ -2622,6 +2647,9 @@ class JarvisLive:
 
     async def _process_dashboard_commands(self) -> None:
         while True:
+            if self._dashboard is None:
+                await asyncio.sleep(0.2)
+                continue
             try:
                 text = await asyncio.wait_for(
                     self._dashboard._command_queue.get(), timeout=0.5
@@ -2808,10 +2836,24 @@ class JarvisLive:
 
         # Start dashboard (optional — needs: pip install fastapi "uvicorn[standard]" cryptography)
         try:
-            from dashboard.server import DashboardServer
-            self._dashboard = DashboardServer()
-            self._dashboard.set_connect_callback(self._on_phone_connected)
-            self._keep_task(asyncio.create_task(self._dashboard.serve()))
+            # fastapi is ~90 ms and is not needed to open the voice session.
+            # Start the phone dashboard after the window is already up.
+            def _start_dashboard():
+                try:
+                    from dashboard.server import DashboardServer
+                    self._dashboard = DashboardServer()
+                    self._dashboard.set_connect_callback(self._on_phone_connected)
+                except Exception as exc:
+                    print(f"[Dashboard] Disabled: {exc}")
+                    self._dashboard = None
+            threading.Thread(target=_start_dashboard, daemon=True, name="dashboard-import").start()
+            async def _serve_when_ready():
+                for _ in range(50):
+                    if self._dashboard is not None:
+                        await self._dashboard.serve()
+                        return
+                    await asyncio.sleep(0.1)
+            self._keep_task(asyncio.create_task(_serve_when_ready()))
             # Runs for the whole lifetime, not just inside an active session
             self._keep_task(asyncio.create_task(self._process_dashboard_commands()))
         except Exception as e:
@@ -2957,6 +2999,7 @@ class JarvisLive:
                     tg.create_task(self._watch_reconnect())
                     tg.create_task(self._watch_stall())
                     tg.create_task(self._send_realtime())
+                    tg.create_task(self._keepalive())
                     tg.create_task(self._listen_audio())
                     tg.create_task(self._receive_audio())
                     tg.create_task(self._play_audio())
@@ -3107,7 +3150,8 @@ class JarvisLive:
                 # held, reconnect at once and keep the conversation.
                 idle = any(k in err_str.lower() for k in (
                     "going away", "goaway", "idle", "1000", "1001", "connection closed",
-                    "keepalive", "deadline expired", "session expired"))
+                    "keepalive", "deadline expired", "session expired",
+                    "1008", "client inactivity", "inactivity"))
                 if idle and self._resume_handle:
                     self._conn_backoff = 0
                     print("[JARVIS] Idle disconnect — reconnecting with session context")
@@ -3153,6 +3197,11 @@ def _exit_process(code: int = 0) -> None:
 
 def main():
     tls.install()      # python.org's Python on a Mac trusts no certificates by itself
+    try:
+        from core.private_files import secure_runtime_files
+        secure_runtime_files(BASE_DIR)
+    except Exception:
+        pass
     ui = JarvisUI("face.png")
     holder: dict = {}
 

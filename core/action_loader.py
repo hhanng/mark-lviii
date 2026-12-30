@@ -165,6 +165,11 @@ class ActionRegistry:
                 record(name, str(result)[:240])
             except Exception:
                 pass
+            try:
+                from core.secguard import note_result
+                note_result(str(result), name)
+            except Exception:
+                pass
             return result
         except Exception as e:
             self._logger(f"Action '{name}' crashed during run(): {e}")
@@ -220,6 +225,74 @@ def _validate(module, filename: str) -> ActionRecord:
                         brief=_opt_text(tool.get("brief")))
 
 
+def _tool_metadata(path: Path) -> dict | None:
+    """Read a literal TOOL dict without importing the module.
+
+    Returns None when the file has no TOOL assignment, or when a field is not a
+    literal (the caller then imports the module, as discovery always used to).
+    """
+    import ast
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError):
+        return None
+    for node in tree.body:
+        value = None
+        if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "TOOL" for t in node.targets):
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "TOOL":
+            value = node.value
+        if value is None:
+            continue
+        if not isinstance(value, ast.Dict):
+            return None
+        meta = {}
+        handler_name = ""
+        for key_node, val_node in zip(value.keys, value.values):
+            if not isinstance(key_node, ast.Constant) or not isinstance(key_node.value, str):
+                return None
+            key = key_node.value
+            if key == "handler":
+                if isinstance(val_node, ast.Name):
+                    handler_name = val_node.id
+                else:
+                    return None
+                continue
+            try:
+                meta[key] = ast.literal_eval(val_node)
+            except (ValueError, TypeError):
+                return None
+        if not handler_name or "name" not in meta:
+            return None
+        meta["handler_name"] = handler_name
+        return meta
+    return {}
+
+
+def _lazy_handler(path: Path, module_name: str):
+    """Import the action on first use, then call its real handler."""
+    def handler(parameters, **ctx):
+        module = sys.modules.get(module_name)
+        if module is None or not hasattr(module, "TOOL"):
+            spec = importlib.util.spec_from_file_location(module_name, path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"could not load {path.name}")
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[module_name] = module
+            try:
+                spec.loader.exec_module(module)
+            except Exception:
+                sys.modules.pop(module_name, None)
+                raise
+        fn = (getattr(module, "TOOL", None) or {}).get("handler")
+        if not callable(fn):
+            raise RuntimeError(f"{path.name} has no handler")
+        return _call_handler(fn, parameters, ctx)
+    handler.__name__ = module_name
+    return handler
+
+
 def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
                      logger: Callable[[str], None] = print) -> ActionRegistry:
     """
@@ -228,6 +301,9 @@ def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
     without one (shared helpers, capture-only modules) are silently ignored.
     Import/validation errors and name collisions are logged and the file is
     skipped — they NEVER raise out of this function.
+
+    Tool schemas are read from the source. The module itself is imported on the
+    first call, so startup does not pay for cv2, playwright, or every action.
     """
     reserved = reserved_names or set()
     actions_dir.mkdir(parents=True, exist_ok=True)
@@ -243,25 +319,48 @@ def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
             continue
         try:
             module_name = f"actions.{path.stem}"
-            # Reuse the already-imported module when present so handlers are the
-            # same objects the rest of the app holds.
-            module = sys.modules.get(module_name)
-            if module is None:
-                spec = importlib.util.spec_from_file_location(module_name, path)
-                if spec is None or spec.loader is None:
-                    raise ImportError("could not build import spec")
-                module = importlib.util.module_from_spec(spec)
-                sys.modules[module_name] = module
-                try:
-                    spec.loader.exec_module(module)
-                except Exception:
-                    sys.modules.pop(module_name, None)
-                    raise
+            meta = None if module_name in sys.modules else _tool_metadata(path)
+            if meta == {}:
+                continue   # helper module: no TOOL dict, do not import it at startup
+            if meta:
+                rec = ActionRecord(
+                    name=str(meta.get("name") or ""),
+                    description=str(meta.get("description") or "").strip(),
+                    parameters=meta.get("parameters") if isinstance(meta.get("parameters"), dict) else dict(_DEFAULT_PARAMS),
+                    handler=_lazy_handler(path, module_name),
+                    file=path.name,
+                    valid=True,
+                    behavior=_opt_upper(meta.get("behavior"), _BEHAVIORS),
+                    scheduling=_opt_upper(meta.get("scheduling"), _SCHEDULING),
+                    tier=_opt_tier(meta.get("tier")),
+                    brief=_opt_text(meta.get("brief")),
+                )
+                if not _NAME_RE.match(rec.name) or not rec.description:
+                    rec = ActionRecord(name=rec.name or path.stem, file=path.name,
+                                       error="TOOL metadata missing name or description.")
+                elif rec.parameters.get("type") != "OBJECT":
+                    rec = ActionRecord(name=rec.name, file=path.name,
+                                       error="TOOL['parameters'] must be a dict with \"type\": \"OBJECT\".")
+            else:
+                # Reuse the already-imported module when present so handlers are the
+                # same objects the rest of the app holds.
+                module = sys.modules.get(module_name)
+                if module is None:
+                    spec = importlib.util.spec_from_file_location(module_name, path)
+                    if spec is None or spec.loader is None:
+                        raise ImportError("could not build import spec")
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[module_name] = module
+                    try:
+                        spec.loader.exec_module(module)
+                    except Exception:
+                        sys.modules.pop(module_name, None)
+                        raise
 
-            if getattr(module, "TOOL", None) is None:
-                continue   # not an action file — a helper/capture-only module
+                if getattr(module, "TOOL", None) is None:
+                    continue   # not an action file — a helper/capture-only module
 
-            rec = _validate(module, path.name)
+                rec = _validate(module, path.name)
 
             if rec.valid and rec.name in reserved:
                 rec = ActionRecord(name=rec.name, file=path.name,
