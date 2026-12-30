@@ -43,7 +43,7 @@ A clone starts empty. Tests use fake names, `example.com` addresses, and `555` n
 
 Mochi talks to [iMessage Hub](https://github.com/hhanng/imessage-hub) over MCP. Defaults:
 
-- MCP: `http://127.0.0.1:8765/mcp`
+- MCP: `http://127.0.0.1:8765/mcp/`
 - Token file: `~/.imessage-hub/token`
 
 Override in `config/api_keys.json`:

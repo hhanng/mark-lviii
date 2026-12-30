@@ -3,7 +3,7 @@
 Settings live in config/api_keys.json (never hardcoded secrets):
 
     imessage_hub_base_url     default http://127.0.0.1:8765
-    imessage_hub_mcp_url      default {base}/mcp
+    imessage_hub_mcp_url      default {base}/mcp/
     imessage_hub_token        optional, stored like other secrets
     imessage_hub_token_file   optional path to a bearer-token file
     imessage_hub_stdio        optional command list or string for `imessage-hub mcp`
@@ -46,7 +46,10 @@ def base_url() -> str:
 
 def mcp_url() -> str:
     raw = str(_cfg().get("imessage_hub_mcp_url") or os.environ.get("IMESSAGE_HUB_MCP_URL") or "").strip()
-    return raw or join_mcp_url(base_url(), "/mcp")
+    url = raw or join_mcp_url(base_url(), "/mcp/")
+    if url.rstrip("/").endswith("/mcp"):
+        return url.rstrip("/") + "/"
+    return url
 
 
 def _token() -> str:

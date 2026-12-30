@@ -1,0 +1,30 @@
+#!/bin/bash
+# Launcher for Mochi.app. Appends to the log; Python adds timestamps and rotates.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+# When this file is copied into Mochi.app/Contents/MacOS, ROOT is not the repo.
+# The builder should rewrite MOCHI_HOME. Default: the directory that holds main.py.
+MOCHI_HOME="${MOCHI_HOME:-$ROOT}"
+if [ ! -f "$MOCHI_HOME/main.py" ]; then
+  MOCHI_HOME="$(cd "$(dirname "$0")" && pwd)"
+fi
+PY="${MOCHI_PYTHON:-python3}"
+LOG_DIR="$HOME/Library/Logs"
+LOG="$LOG_DIR/Mochi.log"
+mkdir -p "$LOG_DIR"
+# Rotate here too, so a previous session is kept even before Python starts.
+if [ -f "$LOG" ]; then
+  size=$(wc -c < "$LOG" | tr -d ' ')
+  if [ "${size:-0}" -ge 5242880 ]; then
+    [ -f "$LOG.2" ] && rm -f "$LOG.2"
+    [ -f "$LOG.1" ] && mv "$LOG.1" "$LOG.2"
+    mv "$LOG" "$LOG.1"
+  fi
+fi
+touch "$LOG"
+chmod 600 "$LOG" 2>/dev/null || true
+export PYTHONUNBUFFERED=1
+export MOCHI_LOG_PATH="$LOG"
+cd "$MOCHI_HOME"
+# Append. Never truncate: '>' would wipe the previous session.
+exec "$PY" "$MOCHI_HOME/main.py" >>"$LOG" 2>&1

@@ -159,6 +159,9 @@ class MainWindow(QMainWindow):
         self.on_push_to_talk   = None   # callable: (enable: bool) -> str scope
         self.ptt_hold          = None   # callable: (held: bool) -> None — windowed chord
         self.wake_get_state    = None   # callable: () -> dict {enabled, awake, ready}
+        self.on_mic_mute       = None   # callable: (muted: bool, source: str) -> None
+        # Mute lives only in this process. A previous session never leaves the
+        # microphone closed after a restart.
         self._muted            = False
         self._current_file: str | None = None
         self._remote_overlay: RemoteKeyOverlay | None = None
@@ -453,7 +456,7 @@ class MainWindow(QMainWindow):
             self._show_setup()
 
         sc_mute = QShortcut(QKeySequence("F4"), self)
-        sc_mute.activated.connect(self._toggle_mute)
+        sc_mute.activated.connect(lambda: self._toggle_mute("F4"))
         sc_full = QShortcut(QKeySequence("F11"), self)
         sc_full.activated.connect(self._toggle_fullscreen)
         sc_intr = QShortcut(QKeySequence("Escape"), self)
@@ -703,15 +706,34 @@ class MainWindow(QMainWindow):
         muted, and pressing the mute key during a video hands the decision back
         to them for good.
         """
-        sound_on = bool(self._video_on and self._video_sound_out
-                        and not self._video_sound_out.isMuted())
-        if sound_on and not self._muted:
+        from core.mic_mute import auto_mute_action, video_holds_mic
+
+        out = self._video_sound_out if self._video_split else self._video_audio
+        playing = False
+        try:
+            playing = bool(
+                self._video_player
+                and self._video_player.playbackState()
+                == QMediaPlayer.PlaybackState.PlayingState
+            )
+        except Exception:
+            playing = bool(self._video_on and not getattr(self, "_video_paused", False))
+        holds = video_holds_mic(
+            video_on=bool(self._video_on),
+            kind=str(getattr(self, "_video_kind", "") or ""),
+            sound_muted=bool(not out or out.isMuted()),
+            playing=playing,
+        )
+        action = auto_mute_action(
+            holds_mic=holds, mic_muted=self._muted, auto_muted=self._video_auto_muted)
+        if action == "mute":
             self._video_auto_muted = True
             self._set_muted(True, "The video's sound is on — silence it, close "
-                                  "it, or press F4 to talk. Typing still works.")
-        elif not sound_on and self._video_auto_muted:
+                                  "it, or press F4 to talk. Typing still works.",
+                            source="video")
+        elif action == "unmute":
             self._video_auto_muted = False
-            self._set_muted(False, "The video is quiet again.")
+            self._set_muted(False, "The video is quiet again.", source="video")
 
     def _sync_video_sound(self) -> None:
         """Keep the separate soundtrack in step with the picture.
@@ -771,6 +793,8 @@ class MainWindow(QMainWindow):
 
     def _on_video_playback(self, state) -> None:
         self._video_paused = state == QMediaPlayer.PlaybackState.PausedState
+        # A finished or paused video is no longer talking over the microphone.
+        self._sync_mic_for_video()
 
     def _on_video_seek(self, seconds: float, relative: bool) -> None:
         p = self._video_player
@@ -1647,7 +1671,7 @@ class MainWindow(QMainWindow):
         row.setSpacing(8)
         self._mute_btn = IconButton("mic", 38, "MIC ACTIVE", "GREEN")
         self._mute_btn.setToolTip("Mute or unmute the microphone  [F4]")
-        self._mute_btn.clicked.connect(self._toggle_mute)
+        self._mute_btn.clicked.connect(lambda: self._toggle_mute("button"))
         self._style_mute_btn()
         row.addWidget(self._mute_btn, 1)
         self._interrupt_btn = IconButton("stop", 38, "INTERRUPT", "MUTED_C")
@@ -3162,25 +3186,37 @@ class MainWindow(QMainWindow):
         if self.on_interrupt:
             self.on_interrupt()
 
-    def _toggle_mute(self):
+    def _toggle_mute(self, source: str = "toggle"):
         # A deliberate press settles the question: whatever the video did, or is
         # about to do, the user has now said what they want.
+        if not isinstance(source, str) or not source:
+            source = "toggle"
         self._video_auto_muted = False
-        self._set_muted(not self._muted)
+        self._set_muted(not self._muted, source=source)
 
-    def _set_muted(self, muted: bool, note: str = ""):
+    def _set_muted(self, muted: bool, note: str = "", source: str = "unknown"):
         muted = bool(muted)
         if muted == self._muted:
             return
         self._muted = muted
         self.hud.muted = muted
         self._style_mute_btn()
+        from core.mic_mute import mute_log_line
+        print(mute_log_line(muted, source))
         if muted:
             self._apply_state("MUTED")
-            self._log.append_log("SYS: Microphone muted." + (f" {note}" if note else ""))
+            self._log.append_log(
+                "SYS: Microphone muted — I cannot hear you. Press F4 or tap "
+                "MIC MUTED to talk." + (f" {note}" if note else ""))
         else:
             self._apply_state("LISTENING")
             self._log.append_log("SYS: Microphone active." + (f" {note}" if note else ""))
+        cb = getattr(self, "on_mic_mute", None)
+        if callable(cb):
+            try:
+                cb(muted, source)
+            except Exception as e:
+                print(f"[Mic] mute callback failed: {e}")
 
     def _style_mute_btn(self):
         if self._muted:

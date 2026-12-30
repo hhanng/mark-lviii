@@ -94,6 +94,7 @@ def test_macos_media_key_posts_nx_events_and_does_not_claim_done():
          mock.patch.object(cs, "_post_macos_media_key", side_effect=fake_post), \
          mock.patch.object(cs, "_mac_player_state", return_value=""), \
          mock.patch.object(cs, "_mac_player_command", return_value=False), \
+         mock.patch.object(cs, "_mac_player_track", return_value=""), \
          mock.patch.object(cs.time, "sleep", return_value=None):
         out = cs.media_play_pause()
     assert posted == [16]
@@ -103,11 +104,16 @@ def test_macos_media_key_posts_nx_events_and_does_not_claim_done():
 
 def test_macos_media_confirms_when_player_state_changes():
     states = iter(["playing", "paused"])
+    posted = []
     with mock.patch.object(cs, "_OS", "Darwin"), \
-         mock.patch.object(cs, "_post_macos_media_key", return_value=True), \
+         mock.patch.object(cs, "_post_macos_media_key", side_effect=lambda k: posted.append(k) or True), \
+         mock.patch.object(cs, "_mac_player_command", return_value=True) as script, \
          mock.patch.object(cs, "_mac_player_state", side_effect=lambda: next(states)), \
+         mock.patch.object(cs, "_mac_player_track", return_value="Song"), \
          mock.patch.object(cs.time, "sleep", return_value=None):
         out = cs.media_play_pause()
+    assert script.called
+    assert posted == []
     assert "status=done" in out
     assert "paused" in out
 

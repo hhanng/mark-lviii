@@ -672,6 +672,8 @@ class JarvisLive:
         self.ui.on_interrupt      = self.interrupt
         self.ui.on_voice_change   = self._on_voice_change     # voice picker → rebuild session
         self.ui.on_audio_device_change = self._on_audio_device_change
+        self.ui.on_mic_mute = self._on_mic_mute
+        self._mute_hint_spoken = False
         self._reconnect_event: asyncio.Event | None = None
         self._reconnect_keep = True   # False → next rebuild drops the resumption handle
 
@@ -1116,6 +1118,21 @@ class JarvisLive:
                 await asyncio.sleep(6)   # gap between consecutive alerts
         except Exception as e:
             print(f"[Monitor] ⚠️ Background check error: {e}")
+
+    def _on_mic_mute(self, muted: bool, source: str = "") -> None:
+        """HUD callback: log is already written; speak once when the mic closes."""
+        if not muted:
+            self._mute_hint_spoken = False
+            return
+        if self._mute_hint_spoken:
+            return
+        self._mute_hint_spoken = True
+        self.plugin_say(
+            "Tell the user in one short sentence, in the language they have been "
+            "speaking, that the microphone is muted so you cannot hear them, and "
+            "that they can press F4 or tap MIC MUTED to turn it back on. "
+            f"(mute source: {source or 'unknown'})"
+        )
 
     def plugin_say(self, instruction: str) -> None:
         """
@@ -3277,6 +3294,11 @@ def _exit_process(code: int = 0) -> None:
 
 def main():
     tls.install()      # python.org's Python on a Mac trusts no certificates by itself
+    try:
+        from core.runtime_log import install as install_runtime_log
+        install_runtime_log()
+    except Exception:
+        pass
     try:
         from core.private_files import secure_runtime_files
         secure_runtime_files(BASE_DIR)
