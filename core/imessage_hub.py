@@ -214,6 +214,7 @@ def connect(force: bool = False) -> str:
 
 def call(action: str, params: dict | None = None, timeout: float = 30.0) -> dict:
     """Call a Hub tool by name. MCP first, then the Hub's JSON RPC."""
+    global _tools
     params = dict(params or {})
     try:
         connect()

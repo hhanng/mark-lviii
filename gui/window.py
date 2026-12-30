@@ -121,6 +121,7 @@ class MainWindow(QMainWindow):
     _quiz_sig       = pyqtSignal(str, object, object)  # (topic, questions, grader)
     _quiz_hide_sig  = pyqtSignal()
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
+    _quit_sig       = pyqtSignal()           # SIGTERM / AppleScript quit, any thread
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -435,6 +436,8 @@ class MainWindow(QMainWindow):
         self._quiz_sig.connect(self._show_quiz)
         self._quiz_hide_sig.connect(self._hide_quiz)
         self._review_sig.connect(self._show_review)
+        self._quit_sig.connect(self._clean_quit)
+        self._force_quit = False
         self._cam_stop = threading.Event()
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
@@ -3278,5 +3281,20 @@ class MainWindow(QMainWindow):
         self._apply_state("LISTENING")
         self._assistant_name = _read_full_config().get("assistant_name", "JARVIS") or "JARVIS"
         self._log.append_log(f"SYS: Initialised. OS={os_name.upper()}. {self._assistant_name} online.")
+
+    def _clean_quit(self) -> None:
+        """Leave without a prompt. AppleScript quit and SIGTERM use this path."""
+        self._force_quit = True
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def closeEvent(self, event) -> None:
+        # A quit Apple Event or SIGTERM must not sit behind a confirmation.
+        # -128 User canceled is what macOS reports when close is refused.
+        self._force_quit = True
+        event.accept()
+        super().closeEvent(event)
 
 
