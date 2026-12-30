@@ -318,12 +318,16 @@ def cancel_evening_before_reminders(
     shift_start: str | None = None,
     vault_root: Path | str | None = None,
     cancel_fn=None,
-) -> list[dict[str, str]]:
-    """Cancel tracked evening-before reminders for a shift date (optionally filtered by start time)."""
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Cancel tracked evening-before reminders for a shift date (optionally filtered by start time).
+
+    Returns ``(cancelled, failed)``. Entries whose cancellation fails or raises
+    are kept in the tracking file so they are not silently lost.
+    """
     with _storage_lock:
         entries = _load_tracked_reminders(vault_root)
         if not entries:
-            return []
+            return [], []
         matched: list[dict[str, str]] = []
         kept: list[dict[str, str]] = []
         for entry in entries:
@@ -334,21 +338,30 @@ def cancel_evening_before_reminders(
             else:
                 kept.append(entry)
         if not matched:
-            return []
+            return [], []
         fn = cancel_fn
         if fn is None:
             from actions.reminder import cancel_reminder as fn
+        cancelled: list[dict[str, str]] = []
+        failed: list[dict[str, str]] = []
         for entry in matched:
+            ok = False
             try:
-                fn(
+                ok = bool(fn(
                     entry.get("reminder_date", ""),
                     entry.get("reminder_time", ""),
                     entry.get("message", ""),
-                )
+                ))
             except Exception as exc:
                 print(f"[Shifts] failed to cancel evening-before reminder: {exc}")
+                ok = False
+            if ok:
+                cancelled.append(entry)
+            else:
+                failed.append(entry)
+                kept.append(entry)
         _save_tracked_reminders(kept, vault_root)
-        return matched
+        return cancelled, failed
 
 
 def upsert_shift(
@@ -358,11 +371,18 @@ def upsert_shift(
     *,
     preserve_existing: bool = False,
     cancel_fn=None,
+    reminder_fn=None,
+    reschedule_reminder: bool = True,
+    now: datetime | None = None,
+    player=None,
+    reminder_report: dict[str, Any] | None = None,
 ) -> tuple[Shift, Path]:
     """Add or update a Modish shift in the vault.
 
     When an existing shift is replaced, any tracked evening-before reminder for
-    the old shift is cancelled automatically so stale reminders never fire.
+    the old shift is cancelled automatically; if cancellation succeeds and
+    ``reschedule_reminder`` is True, a new reminder is scheduled for the edited
+    shift at the same reminder time.
     """
     root = resolve_vault_root(vault_root)
     today_str = datetime.now().strftime("%Y-%m-%d")
@@ -412,13 +432,39 @@ def upsert_shift(
         )
 
     path = safe_rmw_note(root, SHIFTS_REL, _transform, default_skeleton=_skeleton(today_str))
+    all_cancelled: list[dict[str, str]] = []
+    all_failed: list[dict[str, str]] = []
     for old in replaced_old:
-        cancel_evening_before_reminders(
+        c_list, f_list = cancel_evening_before_reminders(
             old.date,
             shift_start=old.start,
             vault_root=root,
             cancel_fn=cancel_fn,
         )
+        all_cancelled.extend(c_list)
+        all_failed.extend(f_list)
+
+    rescheduled_msg = ""
+    rescheduled_time = ""
+    if reschedule_reminder and all_cancelled and not all_failed:
+        rescheduled_time = str(all_cancelled[-1].get("reminder_time") or "20:00").strip()
+        rescheduled_msg = schedule_evening_before_reminder(
+            saved[0],
+            reminder_time=rescheduled_time,
+            now=now,
+            player=player,
+            reminder_fn=reminder_fn,
+            vault_root=root,
+            cancel_fn=cancel_fn,
+        )
+
+    if reminder_report is not None:
+        reminder_report["cancelled"] = all_cancelled
+        reminder_report["failed"] = all_failed
+        if rescheduled_msg:
+            reminder_report["rescheduled"] = rescheduled_msg
+            reminder_report["reminder_time"] = rescheduled_time
+
     return saved[0], path
 
 
@@ -427,6 +473,7 @@ def remove_shift(
     vault_root: Path | str | None = None,
     *,
     cancel_fn=None,
+    reminder_report: dict[str, Any] | None = None,
 ) -> bool:
     """Delete a shift on ``shift_date`` (YYYY-MM-DD) and cancel its evening-before reminder(s)."""
     root = resolve_vault_root(vault_root)
@@ -450,7 +497,10 @@ def remove_shift(
         return False
     safe_rmw_note(root, SHIFTS_REL, _transform)
     if removed[0]:
-        cancel_evening_before_reminders(shift_date, vault_root=root, cancel_fn=cancel_fn)
+        cancelled, failed = cancel_evening_before_reminders(shift_date, vault_root=root, cancel_fn=cancel_fn)
+        if reminder_report is not None:
+            reminder_report["cancelled"] = cancelled
+            reminder_report["failed"] = failed
     return removed[0]
 
 

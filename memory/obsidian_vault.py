@@ -114,15 +114,29 @@ _ALIAS_LINE_RE = re.compile(
     r"also known as|gọi là|goi la|tên gọi|ten goi)(?:\*\*)?\s*(?::|[-–—])\s*(.+)$",
     re.IGNORECASE,
 )
-_ALIAS_NATURAL_RE = re.compile(
+_ALIAS_NATURAL_EXPLICIT_RE = re.compile(
     r"^(?:[-*]\s+)?(?:"
-    r"(?:(?:i|we)\s+)?call\s+(?:him|her|them)\s+"
-    r"|(?:also\s+)?(?:called|known\s+as|goes\s+by|nicknamed)\s+"
+    r"(?:also\s+called|known\s+as|goes\s+by|nicknamed)\s+"
     r"|(?:(?:tôi|toi|mình|minh|han han)\s+)?(?:(?:hay|thường|thuong)\s+)?gọi\s+(?:(?:anh|chị|chi|cô|co|chú|chu|dì|di|em|bạn|ban)\s+(?:ấy\s+|ay\s+)?)?là\s+"
     r"|(?:biệt danh|biet danh|tên gọi|ten goi)\s+(?:là|la)\s+"
     r")(.+)$",
     re.IGNORECASE,
 )
+_ALIAS_CALL_PRONOUN_RE = re.compile(
+    r"^(?:[-*]\s+)?(?:(?:i|we)\s+)?call\s+(?:him|her|them)\s+(.+)$",
+    re.IGNORECASE,
+)
+_NON_ALIAS_WORDS = frozenset({
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun",
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december",
+    "today", "tomorrow", "yesterday", "tonight", "morning", "afternoon", "evening",
+    "night", "later", "soon", "back", "about", "before", "after", "next", "this",
+    "last", "week", "month", "year", "rent", "home", "work", "office", "doctor",
+    "mom", "dad", "mother", "father", "parents", "family", "boss", "manager",
+    "again", "please", "asap", "now", "when", "if", "for", "at", "on", "in",
+})
 _CONTACT_LINE_RE = re.compile(
     r"^(?:[-*]\s+)?(?:\*\*)?(?:contact_name|contact|danh bạ|danh ba)(?:\*\*)?\s*:\s*(.+)$",
     re.IGNORECASE,
@@ -132,8 +146,30 @@ _TEXT_LANG_LINE_RE = re.compile(
     r"(?:\*\*)?\s*(?::|[-–—]|là|la)\s*(.+)$",
     re.IGNORECASE,
 )
-_TEXT_LANG_CONTEXT_TOKENS = (
-    "text", "message", "messaging", "nhan", "gui", "reply", "tra loi", "ngon ngu", "language",
+_TEXT_LANG_CONTEXT_EN_RE = re.compile(
+    r"\b(?:text|texting|texts|message|messages|messaging|reply|replying|language)\b",
+    re.IGNORECASE,
+)
+_TEXT_LANG_CONTEXT_VI_RE = re.compile(
+    r"(?:(?<!\w)nhắn(?!\w)|(?<!\w)gửi(?!\w)|(?<!\w)trả\s+lời(?!\w)|(?<!\w)ngôn\s+ngữ(?!\w))",
+    re.IGNORECASE,
+)
+_TEXT_LANG_CONTEXT_VI_FOLD_RE = re.compile(
+    r"\b(?:nhan\s+tin|gui\s+tin|tra\s+loi|ngon\s+ngu)\b",
+    re.IGNORECASE,
+)
+_TEXT_LANG_NEGATION_RE = re.compile(
+    r"(?<!\w)(?:don't|dont|do\s+not|never|not|no|avoid|stop|đừng|không|chớ|tránh)(?!\w)",
+    re.IGNORECASE,
+)
+_TEXT_LANG_NEGATION_FOLD_RE = re.compile(
+    r"\b(?:dung\s+(?:nhan|gui|tra\s+loi|dung)|khong\s+(?:nhan|gui|tra\s+loi|dung)|khong\s+phai)\b",
+    re.IGNORECASE,
+)
+_TEXT_LANG_EN_NATURAL_RE = re.compile(
+    r"\b(?:in\s+english|english\s+only|bang\s+tieng\s+anh|nhan\s+tieng\s+anh|"
+    r"gui\s+tieng\s+anh|tieng\s+anh\s+thoi|chi\s+tieng\s+anh)\b",
+    re.IGNORECASE,
 )
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]")
 _MEMBER_HEADING_RE = re.compile(
@@ -291,31 +327,53 @@ def normalize_text_language(raw: str) -> str:
 
 
 def _infer_natural_text_language_line(line: str) -> str:
-    """Infer 'en' or 'match' from a natural-language sentence about texting language."""
-    val = fold_vi(str(line or "")).strip()
-    val = re.sub(r"^[-*#\s]+", "", val)
-    val = re.sub(r"\s+", " ", val)
-    if not val or len(val) > 180:
+    """Infer 'en' or 'match' from a natural-language sentence about texting language.
+
+    Uses whole-word matching and rejects negated or ambiguous sentences.
+    """
+    raw = re.sub(r"^[-*#\s]+", "", str(line or "").strip())
+    raw = re.sub(r"\s+", " ", raw)
+    if not raw or len(raw) > 180:
         return ""
-    if not any(tok in val for tok in _TEXT_LANG_CONTEXT_TOKENS):
+    val = fold_vi(raw)
+    has_context = bool(
+        _TEXT_LANG_CONTEXT_EN_RE.search(val)
+        or _TEXT_LANG_CONTEXT_VI_RE.search(raw)
+        or _TEXT_LANG_CONTEXT_VI_FOLD_RE.search(val)
+    )
+    if not has_context:
+        return ""
+    if _TEXT_LANG_NEGATION_RE.search(raw) or _TEXT_LANG_NEGATION_FOLD_RE.search(val):
         return ""
     direct = normalize_text_language(val)
-    if direct:
-        return direct
-    if any(
-        phrase in val
-        for phrase in (
-            "in english",
-            "english only",
-            "bang tieng anh",
-            "nhan tieng anh",
-            "gui tieng anh",
-            "tieng anh thoi",
-            "chi tieng anh",
-        )
-    ):
+    if direct == "match":
+        return "match"
+    if re.search(r"\b(?:vietnamese|tieng\s+viet)\b", val):
+        return ""
+    if direct == "en":
+        return "en"
+    if _TEXT_LANG_EN_NATURAL_RE.search(val):
         return "en"
     return ""
+
+
+def _looks_like_proper_alias(candidate: str) -> bool:
+    """True only when a candidate from 'call him/her/them X' clearly looks like a name."""
+    s = str(candidate or "").strip(" .\"'")
+    if not s:
+        return False
+    words = s.split()
+    if not (1 <= len(words) <= 3):
+        return False
+    for w in words:
+        cleaned = w.strip(".,!?;:\"'()")
+        if not cleaned or any(ch.isdigit() for ch in cleaned):
+            return False
+        if not cleaned[0].isupper():
+            return False
+        if fold_vi(cleaned) in _NON_ALIAS_WORDS:
+            return False
+    return True
 
 
 def note_rule_text(note: dict[str, Any] | None) -> str:
@@ -1857,13 +1915,23 @@ class ObsidianVault:
             aliases.extend(a.strip() for a in raw_aliases.split(",") if a.strip())
         for raw_ln in note_rule_text(note).splitlines():
             s = _FACT_META_RE.sub("", raw_ln).strip()
-            alias_m = _ALIAS_LINE_RE.match(s) or _ALIAS_NATURAL_RE.match(s)
+            alias_m = _ALIAS_LINE_RE.match(s) or _ALIAS_NATURAL_EXPLICIT_RE.match(s)
             if alias_m:
                 aliases.extend(
                     part.strip(" .\"'")
                     for part in re.split(r"[,;/]| và | and | or | hoặc ", alias_m.group(1))
                     if part.strip(" .\"'")
                 )
+            else:
+                call_m = _ALIAS_CALL_PRONOUN_RE.match(s)
+                if call_m:
+                    parts = [
+                        part.strip(" .\"'")
+                        for part in re.split(r"[,;/]| và | and | or | hoặc ", call_m.group(1))
+                        if part.strip(" .\"'")
+                    ]
+                    if parts and all(_looks_like_proper_alias(p) for p in parts):
+                        aliases.extend(parts)
             contact_m = _CONTACT_LINE_RE.match(s)
             if contact_m and contact_m.group(1).strip():
                 contact = contact_m.group(1).strip().strip('"').strip("'")

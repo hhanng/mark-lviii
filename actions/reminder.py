@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import platform
@@ -42,6 +43,15 @@ def _sanitise(text: str, max_len: int = 200) -> str:
             .replace("\r", "")
             .strip()
     )[:max_len]
+
+
+def _legacy_task_name(target_dt: datetime) -> str:
+    return f"JARVISReminder_{target_dt.strftime('%Y%m%d_%H%M%S')}"
+
+
+def _task_name(target_dt: datetime, safe_msg: str) -> str:
+    digest = hashlib.sha256(safe_msg.encode("utf-8")).hexdigest()[:8]
+    return f"{_legacy_task_name(target_dt)}_{digest}"
 
 def _write_notify_script(task_name: str, message: str, os_name: str) -> Path:
     script_path = _scripts_dir() / f"{task_name}.py"
@@ -308,7 +318,7 @@ def reminder(
 
     os_name    = _get_os()
     safe_msg   = _sanitise(message)
-    task_name  = f"JARVISReminder_{target_dt.strftime('%Y%m%d_%H%M%S')}"
+    task_name  = _task_name(target_dt, safe_msg)
 
     # The phone copy is made first and independently: if this machine's
     # scheduler fails, the reminder still reaches the phone, and the other way
@@ -361,28 +371,46 @@ def _add_spoken_routine(message: str, target_dt: datetime) -> str:
 
 
 def _remove_spoken_routine(message: str, target_dt: datetime) -> bool:
-    """Remove any matching spoken reminder routine scheduled by _add_spoken_routine."""
-    removed = False
+    """Remove any matching spoken reminder routine scheduled by _add_spoken_routine.
+
+    Returns True when all matching routines were removed (or none existed), and
+    False if removing a matching routine failed.
+    """
+    want_msg = str(message or "").strip()
+    if not want_msg:
+        return False
     try:
         from core.routines import desktop
         eng = desktop.engine()
         if eng is None:
-            return False
+            return True
         want_ts = target_dt.timestamp()
-        want_msg = str(message or "").strip()
+        ok = True
         for r in eng.list():
             if r.get("source") != "reminder":
                 continue
             rule = (r.get("trigger") or {}).get("rule") or {}
             at_ts = rule.get("at_ts")
             ts_match = at_ts is not None and abs(float(at_ts) - want_ts) < 60.0
-            msg_match = not want_msg or str(r.get("text") or "").strip() == want_msg
+            msg_match = str(r.get("text") or "").strip() == want_msg
             if ts_match and msg_match:
-                if eng.remove(r["id"]):
-                    removed = True
+                if not eng.remove(r["id"]):
+                    ok = False
+        return ok
     except Exception as e:
         print(f"[Reminder] spoken copy removal failed: {e}")
-    return removed
+        return False
+
+
+def _legacy_script_matches(script_path: Path, safe_msg: str) -> bool:
+    """Check whether a legacy-named reminder script contains the exact message."""
+    if not script_path.exists():
+        return False
+    try:
+        content = script_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return f"message = {json.dumps(safe_msg)}" in content
 
 
 def cancel_reminder(
@@ -394,68 +422,97 @@ def cancel_reminder(
 ) -> bool:
     """Cancel a previously scheduled OS reminder and its spoken routine copy.
 
-    Returns True if at least one scheduled artifact (plist, script, task, or routine)
-    was found and removed.
+    Matches both time and message so other reminders at the same minute are untouched.
+    Returns True if the reminder was cancelled or already gone, and False if
+    input is invalid or any unload/delete step failed.
     """
+    raw_msg = str(message or "").strip()
+    if not raw_msg:
+        return False
     try:
         target_dt = datetime.strptime(f"{date_str.strip()} {time_str.strip()}", "%Y-%m-%d %H:%M")
     except ValueError:
         return False
 
     platform_name = os_name or _get_os()
-    task_name = f"JARVISReminder_{target_dt.strftime('%Y%m%d_%H%M%S')}"
-    cancelled = False
+    safe_msg = _sanitise(raw_msg)
+    scripts_dir = _scripts_dir()
+    targets = [_task_name(target_dt, safe_msg)]
+    legacy_name = _legacy_task_name(target_dt)
+    if _legacy_script_matches(scripts_dir / f"{legacy_name}.py", safe_msg):
+        targets.append(legacy_name)
 
-    if platform_name == "mac":
-        label = f"com.jarvis.reminder.{task_name}"
-        plist_path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
-        if plist_path.exists():
+    ok = True
+    for task_name in targets:
+        script_path = scripts_dir / f"{task_name}.py"
+        if platform_name == "mac":
+            label = f"com.jarvis.reminder.{task_name}"
+            plist_path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+            if plist_path.exists():
+                unloaded = False
+                try:
+                    res = subprocess.run(
+                        ["launchctl", "unload", str(plist_path)],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    )
+                    if res.returncode == 0:
+                        unloaded = True
+                    else:
+                        print(f"[Reminder] launchctl unload failed ({res.returncode}): {(res.stderr or res.stdout).strip()}")
+                        ok = False
+                except Exception as e:
+                    print(f"[Reminder] launchctl unload failed: {e}")
+                    ok = False
+                if unloaded:
+                    try:
+                        plist_path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    except Exception as e:
+                        print(f"[Reminder] plist unlink failed: {e}")
+                        ok = False
+        elif platform_name == "windows":
+            if script_path.exists():
+                try:
+                    res = subprocess.run(
+                        ["schtasks", "/Delete", "/TN", task_name, "/F"],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", **_CNW,
+                    )
+                    if res.returncode != 0:
+                        err = (res.stderr or res.stdout or "").lower()
+                        if "cannot find" not in err:
+                            print(f"[Reminder] schtasks delete failed: {err.strip()}")
+                            ok = False
+                except Exception as e:
+                    print(f"[Reminder] schtasks delete failed: {e}")
+                    ok = False
+        else:
+            if script_path.exists() and shutil.which("systemctl"):
+                try:
+                    res = subprocess.run(
+                        ["systemctl", "--user", "stop", f"{task_name}.timer", f"{task_name}.service"],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    )
+                    if res.returncode != 0:
+                        print(f"[Reminder] systemctl stop failed: {(res.stderr or res.stdout).strip()}")
+                        ok = False
+                except Exception as e:
+                    print(f"[Reminder] systemctl stop failed: {e}")
+                    ok = False
+
+        if script_path.exists():
             try:
-                subprocess.run(
-                    ["launchctl", "unload", str(plist_path)],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                )
+                script_path.unlink()
+            except FileNotFoundError:
+                pass
             except Exception as e:
-                print(f"[Reminder] launchctl unload failed: {e}")
-            try:
-                plist_path.unlink(missing_ok=True)
-                cancelled = True
-            except Exception as e:
-                print(f"[Reminder] plist unlink failed: {e}")
-    elif platform_name == "windows":
-        try:
-            res = subprocess.run(
-                ["schtasks", "/Delete", "/TN", task_name, "/F"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", **_CNW,
-            )
-            if res.returncode == 0:
-                cancelled = True
-        except Exception as e:
-            print(f"[Reminder] schtasks delete failed: {e}")
-    else:
-        if shutil.which("systemctl"):
-            try:
-                res = subprocess.run(
-                    ["systemctl", "--user", "stop", f"{task_name}.timer", f"{task_name}.service"],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                )
-                if res.returncode == 0:
-                    cancelled = True
-            except Exception as e:
-                print(f"[Reminder] systemctl stop failed: {e}")
+                print(f"[Reminder] script unlink failed: {e}")
+                ok = False
 
-    script_path = _scripts_dir() / f"{task_name}.py"
-    if script_path.exists():
-        try:
-            script_path.unlink(missing_ok=True)
-            cancelled = True
-        except Exception as e:
-            print(f"[Reminder] script unlink failed: {e}")
+    if not _remove_spoken_routine(raw_msg, target_dt):
+        ok = False
 
-    if _remove_spoken_routine(message, target_dt):
-        cancelled = True
-
-    return cancelled
+    return ok
 
 
 def _mirror_to_cloud(message: str, target_dt: datetime) -> str:

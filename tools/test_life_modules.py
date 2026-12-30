@@ -397,8 +397,10 @@ def test_review_regressions_preserve_data(vault: Path):
 
 @_with_temp_vault
 def test_shift_edit_and_delete_cancels_evening_before_reminder(vault: Path):
+    import subprocess
     from unittest import mock
     from actions import reminder as rem_act
+    from core.routines import desktop as rt_desktop
     from core.routines.engine import RoutineEngine
 
     s1 = shf_mod.Shift(date="2027-01-02", start="10:00", end="18:00", hours=8.0)
@@ -408,30 +410,53 @@ def test_shift_edit_and_delete_cancels_evening_before_reminder(vault: Path):
     cancelled = []
     out = shf_mod.schedule_evening_before_reminder(
         s1,
-        reminder_time="20:00",
+        reminder_time="19:30",
         now=datetime(2026, 12, 30, 12, 0),
-        reminder_fn=lambda params, player=None: (scheduled.append(params) or "Reminder set for January 01 at 08:00 PM."),
+        reminder_fn=lambda params, player=None: (scheduled.append(params) or "Reminder set for January 01 at 07:30 PM."),
         cancel_fn=lambda d, t, m: cancelled.append((d, t, m)) or True,
     )
     assert "Reminder set" in out and len(scheduled) == 1
     state_file = vault / shf_mod._REMINDERS_STATE_FILE
     assert state_file.is_file() and (state_file.stat().st_mode & 0o777) == 0o600
 
-    # Editing the shift must cancel the previous evening-before reminder
+    # Finding 5: Editing the shift cancels the previous reminder AND reschedules at the same time (19:30)
     s1_edited = shf_mod.Shift(date="2027-01-02", start="11:00", end="19:00", hours=8.0)
+    edit_report: dict = {}
     shf_mod.upsert_shift(
         s1_edited,
         replace_existing=True,
+        now=datetime(2026, 12, 30, 12, 0),
+        reminder_fn=lambda params, player=None: (scheduled.append(params) or "Reminder set for January 01 at 07:30 PM."),
         cancel_fn=lambda d, t, m: cancelled.append((d, t, m)) or True,
+        reminder_report=edit_report,
     )
     assert len(cancelled) == 1
-    assert cancelled[0][0] == "2027-01-01" and cancelled[0][1] == "20:00"
+    assert cancelled[0][0] == "2027-01-01" and cancelled[0][1] == "19:30"
     assert "10:00 to 18:00" in cancelled[0][2]
+    assert len(scheduled) == 2
+    assert scheduled[1]["date"] == "2027-01-01" and scheduled[1]["time"] == "19:30"
+    assert "11:00 to 19:00" in scheduled[1]["message"]
+    assert "Reminder set" in edit_report.get("rescheduled", "")
+    assert state_file.is_file()
+
+    # Finding 5 (past time): Editing after reminder time has passed cancels old reminder and reports past time
+    s1_edited2 = shf_mod.Shift(date="2027-01-02", start="12:00", end="20:00", hours=8.0)
+    past_report: dict = {}
+    shf_mod.upsert_shift(
+        s1_edited2,
+        replace_existing=True,
+        now=datetime(2027, 1, 2, 9, 0),
+        reminder_fn=lambda params, player=None: (_ for _ in ()).throw(AssertionError("must not schedule in past")),
+        cancel_fn=lambda d, t, m: cancelled.append((d, t, m)) or True,
+        reminder_report=past_report,
+    )
+    assert len(cancelled) == 2
+    assert "already passed" in past_report.get("rescheduled", "").lower()
     assert not state_file.exists()
 
     # Re-schedule for edited shift, then deleting the shift must cancel it
     shf_mod.schedule_evening_before_reminder(
-        s1_edited,
+        s1_edited2,
         reminder_time="19:30",
         now=datetime(2026, 12, 30, 12, 0),
         reminder_fn=lambda params, player=None: (scheduled.append(params) or "Reminder set."),
@@ -441,23 +466,18 @@ def test_shift_edit_and_delete_cancels_evening_before_reminder(vault: Path):
         "2027-01-02",
         cancel_fn=lambda d, t, m: cancelled.append((d, t, m)) or True,
     ) is True
-    assert len(cancelled) == 2
-    assert cancelled[1][0] == "2027-01-01" and cancelled[1][1] == "19:30"
-    assert "11:00 to 19:00" in cancelled[1][2]
+    assert len(cancelled) == 3
+    assert cancelled[2][0] == "2027-01-01" and cancelled[2][1] == "19:30"
+    assert "12:00 to 20:00" in cancelled[2][2]
     assert not state_file.exists()
 
-    # Verify actions.reminder.cancel_reminder cleans up mac plist, notify script, and spoken routine
+    # Finding 1: Same-minute reminders ("shift" vs "take medicine") do not collide on set or cancel
     with tempfile.TemporaryDirectory() as fake_home:
         home_path = Path(fake_home)
         agents_dir = home_path / "Library" / "LaunchAgents"
         scripts_dir = home_path / ".jarvis" / "reminders"
         agents_dir.mkdir(parents=True)
         scripts_dir.mkdir(parents=True)
-        task_name = "JARVISReminder_20270101_193000"
-        plist_path = agents_dir / f"com.jarvis.reminder.{task_name}.plist"
-        script_path = scripts_dir / f"{task_name}.py"
-        plist_path.write_text("<plist/>", encoding="utf-8")
-        script_path.write_text("# test", encoding="utf-8")
 
         class _DummyHost:
             ready = staticmethod(lambda: False)
@@ -469,27 +489,107 @@ def test_shift_edit_and_delete_cancels_evening_before_reminder(vault: Path):
             log = staticmethod(lambda *_: None)
 
         eng = RoutineEngine(home_path / "routines.json", _DummyHost(), autostart=False)
-        target_dt = datetime(2027, 1, 1, 19, 30)
-        msg = "Modish Nail Bar shift tomorrow (Sat): 11:00 to 19:00."
-        eng.add(
-            name=msg[:60],
-            kind="say",
-            text=msg,
-            trigger={"type": "time", "rule": {"type": "once", "at_ts": target_dt.timestamp()}},
-            source="reminder",
-        )
-        assert len(eng.list()) == 1
-
-        from core.routines import desktop as rt_desktop
+        ok_proc = subprocess.CompletedProcess(args=["launchctl"], returncode=0, stdout="", stderr="")
         with mock.patch.object(Path, "home", return_value=home_path), \
-             mock.patch.object(rem_act.subprocess, "run") as mock_run, \
+             mock.patch.object(rem_act, "_get_os", return_value="mac"), \
+             mock.patch.object(rem_act.subprocess, "run", return_value=ok_proc), \
              mock.patch.object(rt_desktop, "engine", return_value=eng):
-            ok = rem_act.cancel_reminder("2027-01-01", "19:30", msg, os_name="mac")
-        assert ok is True
-        assert not plist_path.exists()
-        assert not script_path.exists()
-        assert eng.list() == []
-        mock_run.assert_called_once()
+            r_shift = rem_act.reminder({"date": "2030-01-01", "time": "20:00", "message": "shift"})
+            r_meds = rem_act.reminder({"date": "2030-01-01", "time": "20:00", "message": "take medicine"})
+            assert "Reminder set" in r_shift and "Reminder set" in r_meds
+
+            # Also plant a legacy-format reminder with a different message at the same minute
+            legacy_name = "JARVISReminder_20300101_200000"
+            legacy_plist = agents_dir / f"com.jarvis.reminder.{legacy_name}.plist"
+            legacy_script = scripts_dir / f"{legacy_name}.py"
+            legacy_plist.write_text("<plist/>", encoding="utf-8")
+            legacy_script.write_text('message = "other legacy reminder"\n', encoding="utf-8")
+
+            shift_task = rem_act._task_name(datetime(2030, 1, 1, 20, 0), "shift")
+            meds_task = rem_act._task_name(datetime(2030, 1, 1, 20, 0), "take medicine")
+            assert shift_task != meds_task
+            assert (agents_dir / f"com.jarvis.reminder.{shift_task}.plist").exists()
+            assert (agents_dir / f"com.jarvis.reminder.{meds_task}.plist").exists()
+            assert len(eng.list()) == 2
+
+            # Cancel only "shift": "take medicine" and unrelated legacy reminder must remain intact
+            assert rem_act.cancel_reminder("2030-01-01", "20:00", "shift", os_name="mac") is True
+            assert not (agents_dir / f"com.jarvis.reminder.{shift_task}.plist").exists()
+            assert not (scripts_dir / f"{shift_task}.py").exists()
+            assert (agents_dir / f"com.jarvis.reminder.{meds_task}.plist").exists()
+            assert (scripts_dir / f"{meds_task}.py").exists()
+            assert [r["text"] for r in eng.list()] == ["take medicine"]
+            assert legacy_plist.exists() and legacy_script.exists()
+
+            # Already-gone reminder counts as cancelled (returns True)
+            assert rem_act.cancel_reminder("2030-01-01", "20:00", "shift", os_name="mac") is True
+
+            # Legacy-format reminder IS cancelled when its script contains the matching message
+            assert rem_act.cancel_reminder("2030-01-01", "20:00", "other legacy reminder", os_name="mac") is True
+            assert not legacy_plist.exists() and not legacy_script.exists()
+
+        # Finding 4: launchctl failure returns False and leaves plist intact
+        fail_proc = subprocess.CompletedProcess(args=["launchctl"], returncode=1, stdout="", stderr="failed")
+        with mock.patch.object(Path, "home", return_value=home_path), \
+             mock.patch.object(rem_act.subprocess, "run", return_value=fail_proc), \
+             mock.patch.object(rt_desktop, "engine", return_value=eng):
+            assert rem_act.cancel_reminder("2030-01-01", "20:00", "take medicine", os_name="mac") is False
+            assert (agents_dir / f"com.jarvis.reminder.{meds_task}.plist").exists()
+
+        # Finding 4: file delete failure also returns False
+        with mock.patch.object(Path, "home", return_value=home_path), \
+             mock.patch.object(rem_act.subprocess, "run", return_value=ok_proc), \
+             mock.patch.object(Path, "unlink", side_effect=PermissionError("denied")), \
+             mock.patch.object(rt_desktop, "engine", return_value=eng):
+            assert rem_act.cancel_reminder("2030-01-01", "20:00", "take medicine", os_name="mac") is False
+
+
+@_with_temp_vault
+def test_shift_cancel_failure_keeps_tracking_and_reports_honestly(vault: Path):
+    from unittest import mock
+
+    s1 = shf_mod.Shift(date="2030-02-02", start="10:00", end="18:00", hours=8.0)
+    shf_mod.upsert_shift(s1)
+    shf_mod.schedule_evening_before_reminder(
+        s1,
+        reminder_time="20:00",
+        now=datetime(2030, 1, 30, 12, 0),
+        reminder_fn=lambda params, player=None: "Reminder set.",
+    )
+    assert len(shf_mod._load_tracked_reminders()) == 1
+
+    # When cancel_fn returns False or raises, tracking entry must be preserved
+    cancelled, failed = shf_mod.cancel_evening_before_reminders(
+        "2030-02-02", cancel_fn=lambda d, t, m: False
+    )
+    assert cancelled == [] and len(failed) == 1
+    assert len(shf_mod._load_tracked_reminders()) == 1
+
+    def _boom(d, t, m):
+        raise OSError("disk error")
+
+    cancelled2, failed2 = shf_mod.cancel_evening_before_reminders("2030-02-02", cancel_fn=_boom)
+    assert cancelled2 == [] and len(failed2) == 1
+    assert len(shf_mod._load_tracked_reminders()) == 1
+
+    # actions/work_shifts.py must report failure plainly (never claim "Cancelled")
+    with mock.patch("actions.reminder.cancel_reminder", return_value=False):
+        edit_out = act_shifts.work_shifts({"action": "edit", "phrase": "2030-02-02 11:00-19:00"})
+        assert "Failed to cancel" in edit_out and "Cancelled" not in edit_out
+        assert len(shf_mod._load_tracked_reminders()) == 1
+
+        del_out = act_shifts.work_shifts({"action": "remove", "date": "2030-02-02"})
+        assert "Failed to cancel" in del_out and "Cancelled" not in del_out
+        assert len(shf_mod._load_tracked_reminders()) == 1
+
+    # When edit succeeds with a working reminder + cancel, action reports rescheduling
+    shf_mod.upsert_shift(shf_mod.Shift(date="2030-02-02", start="10:00", end="18:00", hours=8.0))
+    with mock.patch("actions.reminder.cancel_reminder", return_value=True), \
+         mock.patch("actions.reminder.reminder", return_value="Reminder set for February 01 at 08:00 PM."):
+        resched_out = act_shifts.work_shifts({"action": "edit", "phrase": "2030-02-02 12:00-20:00"})
+        assert "Cancelled" in resched_out and "rescheduled" in resched_out.lower()
+        tracked = shf_mod._load_tracked_reminders()
+        assert len(tracked) == 1 and "12:00 to 20:00" in tracked[0]["message"]
 
 
 @_with_temp_vault

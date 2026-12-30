@@ -279,6 +279,43 @@ def test_natural_language_alias_and_text_language_lines(tmp: Path, vault_dir: Pa
     assert minh_lang["policy"] == "en" and minh_lang["rule"] == "default"
 
 
+@_with_temp_env
+def test_natural_language_negation_word_boundary_and_alias_guards(tmp: Path, vault_dir: Path):
+    from memory.obsidian_vault import _infer_natural_text_language_line
+
+    # Finding 2: negations, whole-word collisions, and ambiguous lines must return ""
+    must_reject = [
+        "Don't text him in English",
+        "Never reply in English",
+        "Nhắn tin tiếng Việt, đừng nhắn tiếng Anh",
+        "Text him in Vietnamese, not in English",
+        "Nhân viên dạy bằng tiếng Anh",
+        "Textbook is in English",
+    ]
+    for line in must_reject:
+        assert _infer_natural_text_language_line(line) == "", f"should reject: {line!r}"
+    assert _infer_natural_text_language_line("Always text him in English") == "en"
+
+    # Finding 3: ordinary sentences must NOT become aliases
+    _write(
+        vault_dir / DIR_PEOPLE / "Alex Rivera.md",
+        "---\n"
+        "category: relationships\n"
+        "source: owner\n"
+        "trust: trusted\n"
+        "---\n\n"
+        "# Alex Rivera\n\n"
+        "- Call her mom\n"
+        "- Call him back tomorrow\n"
+        "- Call her Monday\n"
+        "- Called yesterday about rent\n",
+    )
+    v = ObsidianVault(vault_dir)
+    note = v.refresh()[f"{DIR_PEOPLE}/Alex Rivera.md"]
+    _contact, aliases = v.person_aliases_from_note(note)
+    assert aliases == [], f"ordinary sentences became aliases: {aliases}"
+
+
 if __name__ == "__main__":
     tests = [fn for name, fn in list(globals().items()) if name.startswith("test_") and callable(fn)]
     for fn in tests:
