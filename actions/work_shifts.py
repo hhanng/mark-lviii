@@ -36,7 +36,7 @@ def work_shifts(parameters: dict, player=None) -> str:
                     "Provide either phrase (e.g. 'I work Saturday 10 to 6') or date + start + end.",
                 )
 
-            saved, _ = mod.upsert_shift(shift, replace_existing=True)
+            saved, _ = mod.upsert_shift(shift, replace_existing=True, preserve_existing=(action == "add"))
             rem_msg = ""
             if bool(p.get("remind_evening_before", False)):
                 rem_time = str(p.get("reminder_time") or "20:00").strip()

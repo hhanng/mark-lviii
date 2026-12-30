@@ -297,6 +297,104 @@ def test_action_loader_discovers_all_four_life_tools():
         assert reg.has(name), f"action_loader did not discover {name}"
 
 
+@_with_temp_vault
+def test_review_regressions_parsing(vault: Path):
+    ref = date(2026, 12, 30)
+    s = shf_mod.parse_shift_phrase("2026-12-31 10:00-18:00", ref_date=ref)
+    assert (s.date, s.start, s.end) == ("2026-12-31", "10:00", "18:00")
+
+    valid = {
+        "$.50": "0.50",
+        ".75 dollars": "0.75",
+        "five dollars ninety nine": "5.99",
+        "five dollars eighteen": "5.18",
+        "12 dollars 2026-12-29": "12.00",
+        "20 dollars 3 coffees": "20.00",
+        "$12 and 50 cents": "12.50",
+        "twelve dollars and 50 cents": "12.50",
+        "5 dollars and fifty cents": "5.50",
+        "one thousand two hundred dollars": "1200.00",
+        "I spent 12 on lunch for 2": "12.00",
+        "USD 15": "15.00",
+        "spent $12, and had fun": "12.00",
+        "ten dollars on two coffees": "10.00",
+    }
+    for raw, expected in valid.items():
+        got = exp_mod.parse_amount(raw)
+        assert got == Decimal(expected), f"parse_amount({raw!r}) = {got}, expected {expected}"
+    for bad in ("$5k", "$12,50", "12,50 dollars", "2 coffees for 9.50",
+                "2 thousand dollars", "minus five dollars", "half a dollar", "$5 and $6", Decimal("0.001")):
+        try:
+            exp_mod.parse_amount(bad)
+            raise AssertionError(f"parse_amount({bad!r}) should have failed")
+        except ValueError:
+            pass
+
+
+@_with_temp_vault
+def test_review_regressions_preserve_data(vault: Path):
+    from life_modules import storage
+
+    e, p = exp_mod.add_expense("5", note="coffee", expense_date="20261230")
+    assert e.date == "2026-12-30" and p.name == "2026-12.md"
+    original = p.read_text(encoding="utf-8")
+    manual = original.replace(MOCHI_END, "| 2026-12-29 | 12 USD | food | manual entry |\n" + MOCHI_END)
+    p.write_text(manual, encoding="utf-8")
+    try:
+        exp_mod.add_expense("6", expense_date="2026-12-30")
+        raise AssertionError("unrecognized content must not be overwritten")
+    except ValueError:
+        pass
+    assert p.read_text(encoding="utf-8") == manual
+
+    invalid = original.encode("utf-8") + b"\xff"
+    p.write_bytes(invalid)
+    try:
+        exp_mod.add_expense("6", expense_date="2026-12-30")
+        raise AssertionError("invalid encoding must not be overwritten")
+    except ValueError:
+        pass
+    assert p.read_bytes() == invalid
+
+    p.unlink()
+    def create_concurrently(raw):
+        if not p.exists():
+            p.write_text(original, encoding="utf-8")
+            return "stale"
+        return raw + "retry\n"
+    storage.safe_rmw_note(vault, f"{DIR_EXPENSES}/2026-12.md", create_concurrently)
+    assert p.read_text(encoding="utf-8") == original + "retry\n"
+
+    counter = [0]
+    def always_change(raw):
+        counter[0] += 1
+        p.write_text(original + str(counter[0]) + "\n", encoding="utf-8")
+        return "stale"
+    try:
+        storage.safe_rmw_note(vault, f"{DIR_EXPENSES}/2026-12.md", always_change)
+        raise AssertionError("persistent conflict must fail")
+    except ValueError:
+        pass
+    assert p.read_text(encoding="utf-8") == original + "4\n"
+
+    act_shifts.work_shifts({"action": "add", "phrase": "2030-01-02 10:00-12:00", "note": "opening"})
+    act_shifts.work_shifts({"action": "add", "phrase": "2030-01-02 13:00-17:00"})
+    assert len(shf_mod.load_shifts()) == 2
+    act_shifts.work_shifts({"action": "edit", "phrase": "2030-01-02 10:00-12:30"})
+    shifts = shf_mod.load_shifts()
+    assert len(shifts) == 2 and shifts[0].end == "12:30" and shifts[0].note == "opening"
+
+    hab_mod.define_habits("Study")
+    hab_mod.define_habits("Study English")
+    assert {h.name for h in hab_mod.list_habits()} == {"Study", "Study English"}
+    _, hp = hab_mod.check_in_habit("Study", check_date="20261229", note="chapter 1")
+    hp.write_text(hp.read_text(encoding="utf-8").replace(
+        MOCHI_END, "| 2026-12-28 | Skipped | rest day |\n" + MOCHI_END), encoding="utf-8")
+    status, _ = hab_mod.check_in_habit("Study", check_date="2026-12-29")
+    assert status.checkins == [("2026-12-29", "chapter 1")]
+    assert "| 2026-12-28 | Skipped | rest day |" in hp.read_text(encoding="utf-8")
+
+
 if __name__ == "__main__":
     tests = [fn for name, fn in list(globals().items()) if name.startswith("test_") and callable(fn)]
     for fn in tests:

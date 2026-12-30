@@ -15,6 +15,7 @@ from typing import Any
 
 from life_modules.storage import (
     DIR_EXPENSES,
+    ensure_rewritable_note,
     MOCHI_END,
     MOCHI_START,
     clean_cell,
@@ -58,50 +59,12 @@ _TENS = {
 
 # Reject explicit negative numbers before matching unsigned amounts
 _NEGATIVE_AMOUNT_RE = re.compile(r"(?:^|\s)-\s*\$?\s*\d+(?:[.,]\d+)?")
-_DOLLAR_NUM_RE = re.compile(
-    r"\$\s*(?P<num>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<dec>\d{1,2}))?(?!\d)"
-)
-_WORD_DOLLAR_RE = re.compile(
-    r"\b(?P<num>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<dec>\d{1,2}))?\s*"
-    r"(?:dollars?|bucks?|usd)\b(?:\s*(?:and\s*)?(?P<cents>\d{1,2})\s*(?:cents?)?)?",
-    re.IGNORECASE,
-)
-_CENTS_ONLY_RE = re.compile(r"\b(?P<cents>\d{1,4})\s*cents?\b", re.IGNORECASE)
-_PLAIN_NUM_RE = re.compile(r"(?<![A-Za-z0-9_$\-])(?P<num>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<dec>\d{1,2}))?(?![A-Za-z0-9_.])")
-
-
 @dataclass
 class Expense:
     date: str          # YYYY-MM-DD
     amount: Decimal    # USD quantized to 0.01
     category: str
     note: str = ""
-
-
-def _parse_small_words(tokens: list[str]) -> int | None:
-    """Parse English number words up to 999 (e.g. 'twenty five', 'two hundred ten')."""
-    if not tokens:
-        return None
-    total = 0
-    cur = 0
-    used = False
-    for tok in tokens:
-        t = tok.lower().strip("-")
-        if t == "and":
-            continue
-        if t in _UNITS:
-            cur += _UNITS[t]
-            used = True
-        elif t in _TENS:
-            cur += _TENS[t]
-            used = True
-        elif t == "hundred":
-            cur = (cur or 1) * 100
-            used = True
-        else:
-            return None
-    total += cur
-    return total if used else None
 
 
 def _to_decimal(val: Decimal | float | int | str) -> Decimal:
@@ -113,17 +76,103 @@ def _to_decimal(val: Decimal | float | int | str) -> Decimal:
         raise ValueError("Expense amount must be a positive number.")
     if d > Decimal("1000000"):
         raise ValueError("Expense amount exceeds sanity limit ($1,000,000).")
-    return d.quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+    result = d.quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+    if result <= 0:
+        raise ValueError("Expense amount must be at least one cent.")
+    return result
+
+
+def _word_number(tokens: list[str]) -> int | None:
+    """Convert English number words, including thousands and millions."""
+    total = 0
+    current = 0
+    used = False
+    for t in tokens:
+        t = t.lower()
+        if t == "and":
+            continue
+        if t in _UNITS:
+            current += _UNITS[t]
+        elif t in _TENS:
+            current += _TENS[t]
+        elif t == "hundred":
+            current = (current or 1) * 100
+        elif t in ("thousand", "million"):
+            total += (current or 1) * (1000 if t == "thousand" else 1000000)
+            current = 0
+        else:
+            return None
+        used = True
+    return total + current if used else None
+
+
+_WORDS = sorted(set(_UNITS) | set(_TENS) | {"hundred", "thousand", "million", "and"}, key=len, reverse=True)
+_WORD = "(?:" + "|".join(_WORDS) + ")"
+_WORD_SEQ_RE = re.compile(r"\b" + _WORD + r"\b(?:[\s-]+" + _WORD + r"\b)*", re.IGNORECASE)
+_AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?"
+_CURRENCY_RE = re.compile(
+    (
+        r"(?<![\w.,])\$\s*(?P<prefix>AMOUNT)"
+        r"|(?<![\w.,])USD\s*(?P<usd>AMOUNT)"
+        r"|(?<![\w.,$])(?P<suffix>AMOUNT)\s*(?:dollars?|bucks?|usd)\b"
+        r"|(?<![\w.,$])(?P<cents>AMOUNT)\s*(?:cents?\b|¢)"
+    ).replace("AMOUNT", _AMOUNT),
+    re.IGNORECASE,
+)
+_NUMBER_RE = re.compile(r"(?<![\w.,$])" + _AMOUNT + r"(?![\w]|\.\d|,\d)")
+_ISO_DATE_RE = re.compile(r"(?<!\w)\d{4}-\d{2}-\d{2}(?!\w)")
+
+
+def _convert_word_amounts(text: str) -> str:
+    def replace(m: re.Match) -> str:
+        whole = m.group(0)
+        tokens_m = list(re.finditer(r"[A-Za-z]+", whole))
+        while tokens_m and tokens_m[0].group().lower() == "and":
+            tokens_m.pop(0)
+        while tokens_m and tokens_m[-1].group().lower() == "and":
+            tokens_m.pop()
+        if not tokens_m:
+            return whole
+        start = m.start() + tokens_m[0].start()
+        end = m.start() + tokens_m[-1].end()
+        currency_after = re.match(r"\s*(?:dollars?|bucks?|usd|cents?)\b", text[end:], re.IGNORECASE)
+        cents_context = re.search(r"(?:dollars?|bucks?|usd)\b\s*(?:and\s*)?$", text[:start], re.IGNORECASE)
+        if not currency_after and not cents_context:
+            return whole
+
+        tokens = [t.group().lower() for t in tokens_m]
+        # Discard articles that do not represent a number.
+        for i in range(len(tokens) - 1, -1, -1):
+            if tokens[i] in ("a", "an"):
+                nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+                numeric = nxt in ("hundred", "thousand", "million") or (not nxt and bool(currency_after))
+                if numeric:
+                    tokens_m, tokens = tokens_m[i:], tokens[i:]
+                else:
+                    tokens_m, tokens = tokens_m[i + 1:], tokens[i + 1:]
+                break
+        while tokens and tokens[0] == "and":
+            tokens_m, tokens = tokens_m[1:], tokens[1:]
+        if not tokens:
+            return whole
+        value = _word_number(tokens)
+        if value is None:
+            return whole
+        return whole[:tokens_m[0].start()] + str(value) + whole[tokens_m[-1].end():]
+
+    return _WORD_SEQ_RE.sub(replace, text)
+
+
+def _check_amount_suffix(text: str, end: int) -> None:
+    rest = text[end:]
+    if re.match(r"(?:\d|[.,]\d|\w)", rest) or re.match(
+        r"\s*(?:k|thousand|thousands|million|millions|billion|hundred|grand)\b", rest, re.IGNORECASE
+    ):
+        raise ValueError("Malformed or ambiguous expense amount. Please give the amount as a number, such as $1200.")
 
 
 def parse_amount(raw: str | int | float | Decimal) -> Decimal:
-    """Robustly parse a positive USD amount from numeric or natural-language input.
-
-    Supports: ``$12``, ``$12.50``, ``$1,250.75``, ``12 dollars``, ``12 bucks``,
-    ``12 dollars 50 cents``, ``50 cents``, ``0.99``, ``twelve dollars``,
-    ``twenty-five bucks``, ``a dollar fifty``.
-    Raises ``ValueError`` on negative, zero, NaN, malformed, or missing amounts.
-    """
+    """Parse a positive USD amount; reject negative, malformed, or ambiguous inputs."""
     if isinstance(raw, (int, float, Decimal)) and not isinstance(raw, bool):
         return _to_decimal(raw)
 
@@ -131,68 +180,95 @@ def parse_amount(raw: str | int | float | Decimal) -> Decimal:
     if not text:
         raise ValueError("Empty expense amount.")
 
-    if _NEGATIVE_AMOUNT_RE.search(text):
+    text = _ISO_DATE_RE.sub(" ", text)
+    text = re.sub(r"\bon\s+\d{1,2}/\d{1,2}(?:/\d{2,4})?\b", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b7[- ]eleven\b", "store", text, flags=re.IGNORECASE)
+
+    if (
+        _NEGATIVE_AMOUNT_RE.search(text)
+        or re.search(r"(?:^|[\s(])[-−–]\s*\$?\s*(?:\d|\.\d)", text)
+        or re.search(r"\$\s*[-−–]", text)
+        or re.search(r"\b(?:minus|negative)\b", text, re.IGNORECASE)
+    ):
         raise ValueError("Expense amount cannot be negative.")
 
-    # Reject malformed multi-decimal numbers like "$12.500" or "12.3.4"
     if re.search(r"\d+\.\d{3,}\b", text) or re.search(r"\d+\.\d+\.\d+", text):
-        raise ValueError(f"Malformed decimal amount in: {text!r}")
+        raise ValueError("Malformed decimal amount.")
 
-    # 1. "$12.50" or "$1,250.75"
-    m = _DOLLAR_NUM_RE.search(text)
-    if m:
-        num = m.group("num").replace(",", "")
-        dec = m.group("dec")
-        return _to_decimal(f"{num}.{dec}" if dec is not None else num)
+    if re.search(
+        r"\b(?:half|quarter)\s+(?:(?:a|an|of)\s+)?(?:dollars?|bucks?|hundred|thousand)\b"
+        r"|\b(?:dollars?|bucks?)\s+and\s+a\s+half\b",
+        text, re.IGNORECASE,
+    ):
+        raise ValueError("Please give the fractional expense amount as a decimal number.")
 
-    # 2. "12 dollars [and 50 cents]" / "12.50 bucks" / "12 USD"
-    m = _WORD_DOLLAR_RE.search(text)
-    if m:
-        num = m.group("num").replace(",", "")
-        dec = m.group("dec")
-        cents = m.group("cents")
-        base = Decimal(f"{num}.{dec}" if dec is not None else num)
-        if cents is not None:
-            base += Decimal(int(cents)) / Decimal(100)
+    # Leading decimal amounts: $.50 or .75 dollars.
+    text = re.sub(r"(?<![\w.,])\.(\d{1,2})(?![\d.])", r"0.\1", text)
+
+    for token in re.finditer(r"\d[\d,]*(?:\.\d+)?", text):
+        value = token.group(0).rstrip(",")
+        if "," in value and not re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", value):
+            raise ValueError("Malformed expense amount. Use commas only as thousands separators.")
+
+    if re.search(r"\d\s*(?:k|hundred|thousand|million|billion|grand)\b", text, re.IGNORECASE):
+        raise ValueError("Please give the expense amount as a single number, such as $2000.")
+    text = _convert_word_amounts(text)
+    matches = list(_CURRENCY_RE.finditer(text))
+    if matches:
+        m = matches[0]
+        if m.group("cents") is not None:
+            if len(matches) != 1:
+                raise ValueError("Found more than one expense amount. Please specify one total.")
+            _check_amount_suffix(text, m.end())
+            return _to_decimal(Decimal(m.group("cents").replace(",", "")) / Decimal(100))
+
+        number = m.group("prefix") or m.group("usd") or m.group("suffix")
+        _check_amount_suffix(text, m.end())
+        base = Decimal(number.replace(",", ""))
+        end = m.end()
+        consumed = {0}
+        rest = text[end:]
+        cm = re.match(
+            r"\s+(?:and\s+)?(?P<cents>\d{1,2})(?![\d]|[.,]\d)"
+            r"(?P<unit>\s*(?:cents?\b|¢))?",
+            rest, re.IGNORECASE,
+        )
+        if cm:
+            tail = rest[cm.end():]
+            bare_end = re.fullmatch(r"\s*[.!]?\s*", tail) is not None
+            if cm.group("unit") or bare_end:
+                if "." in number:
+                    raise ValueError("Ambiguous expense amount. Please specify one total.")
+                if not cm.group("unit") and len(cm.group("cents")) != 2:
+                    raise ValueError("Ambiguous cents. Please specify the cents, such as 5 dollars and 5 cents.")
+                base += Decimal(int(cm.group("cents"))) / Decimal(100)
+                end += cm.end()
+                for i, other in enumerate(matches[1:], 1):
+                    if other.start() < end:
+                        consumed.add(i)
+        if len(consumed) != len(matches):
+            raise ValueError("Found more than one expense amount. Please specify one total.")
         return _to_decimal(base)
 
-    # 3. "50 cents"
-    m = _CENTS_ONLY_RE.search(text)
-    if m:
-        return _to_decimal(Decimal(int(m.group("cents"))) / Decimal(100))
+    if "$" in text:
+        raise ValueError("Could not parse a valid USD amount.")
 
-    # 4. English words + currency ("twelve dollars", "twenty-five bucks", "a dollar fifty")
-    word_m = re.search(
-        r"\b(?P<whole>(?:(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|"
-        r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
-        r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|and)[\s\-]+)+)"
-        r"(?:dollars?|bucks?|usd)\b(?:\s*(?:and\s*)?(?P<frac>(?:twenty|thirty|forty|fifty|"
-        r"sixty|seventy|eighty|ninety|ten|fifteen|five|one|two|three|four|six|seven|eight|nine)[\s\-]*)+)?",
-        text,
-        re.IGNORECASE,
-    )
-    if word_m:
-        whole_toks = [t for t in re.split(r"[\s\-]+", word_m.group("whole").strip()) if t]
-        whole = _parse_small_words(whole_toks)
-        if whole is not None:
-            total = Decimal(whole)
-            frac_raw = (word_m.group("frac") or "").strip()
-            if frac_raw:
-                frac_toks = [t for t in re.split(r"[\s\-]+", frac_raw) if t]
-                frac = _parse_small_words(frac_toks)
-                if frac is not None and 0 < frac < 100:
-                    total += Decimal(frac) / Decimal(100)
-            return _to_decimal(total)
-
-    # 5. Plain numeric value (e.g. "12.50" or "spent 15 on lunch") — skip ISO dates first
-    stripped_dates = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", text)
-    m = _PLAIN_NUM_RE.search(stripped_dates)
-    if m:
-        num = m.group("num").replace(",", "")
-        dec = m.group("dec")
-        return _to_decimal(f"{num}.{dec}" if dec is not None else num)
-
-    raise ValueError(f"Could not parse a valid USD amount from: {text!r}")
+    numbers = list(_NUMBER_RE.finditer(text))
+    if not numbers:
+        raise ValueError("Could not parse a valid USD amount.")
+    chosen = numbers[0]
+    if len(numbers) > 1:
+        preferred = [
+            n for n in numbers
+            if re.search(r"\b(?:spent|paid|pay|cost(?:\s+me)?|logged|log|expense(?:\s+of)?)\s+$", text[:n.start()], re.IGNORECASE)
+        ]
+        if len(preferred) != 1:
+            raise ValueError("Found several numbers. Please specify which amount you spent, such as $12.")
+        chosen = preferred[0]
+        if re.match(r"\s*(?:and|or|to|-|\+)\s*\d", text[chosen.end():], re.IGNORECASE):
+            raise ValueError("Found several possible expense amounts. Please specify one total.")
+    _check_amount_suffix(text, chosen.end())
+    return _to_decimal(chosen.group(0).replace(",", ""))
 
 
 def infer_category(note: str, explicit_category: str = "") -> str:
@@ -281,6 +357,14 @@ def _render_expenses_table(rows: list[Expense]) -> str:
     return "\n".join(lines)
 
 
+def _valid_expense_row(cols: list[str]) -> bool:
+    try:
+        _to_decimal(cols[1].replace("$", "").replace(",", "").strip())
+        return True
+    except ValueError:
+        return False
+
+
 def add_expense(
     amount: str | int | float | Decimal,
     note: str = "",
@@ -292,8 +376,8 @@ def add_expense(
     root = resolve_vault_root(vault_root)
     amt = parse_amount(amount)
     d_str = expense_date or datetime.now().strftime("%Y-%m-%d")
-    # Validate ISO date
-    date.fromisoformat(d_str)
+    # Validate and normalize the ISO date
+    d_str = date.fromisoformat(d_str).isoformat()
     cat = infer_category(note, explicit_category=category)
     exp = Expense(date=d_str, amount=amt, category=cat, note=clean_cell(note) or cat)
     ym = d_str[:7]
@@ -301,6 +385,7 @@ def add_expense(
     today_str = datetime.now().strftime("%Y-%m-%d")
 
     def _transform(raw: str) -> str:
+        ensure_rewritable_note(raw, ("Date", "Amount (USD)", "Category", "Note"), _valid_expense_row)
         existing = _parse_expenses_from_md(raw)
         existing.append(exp)
         return replace_mochi_block(

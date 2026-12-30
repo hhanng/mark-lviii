@@ -7,8 +7,10 @@ RLock with optimistic ``mtime_ns`` conflict retries for concurrent safety.
 from __future__ import annotations
 
 import os
+import re
 import threading
 import unicodedata
+from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -34,7 +36,57 @@ DIR_HABITS = "Thói quen"
 DIR_DAILY = "Nhật ký"
 DIR_PROJECTS = "Dự án"
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
 _storage_lock = threading.RLock()
+_held_locks = threading.local()
+
+
+@contextmanager
+def _process_lock(directory: Path):
+    """Serialize writes between processes without adding lock files to the vault."""
+    if fcntl is None:
+        yield
+        return
+    key = str(directory.resolve())
+    held = getattr(_held_locks, "keys", None)
+    if held is None:
+        held = _held_locks.keys = set()
+    if key in held:
+        yield
+        return
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.discard(key)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _snapshot(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def valid_iso_date(value: str) -> bool:
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return False
+    try:
+        date.fromisoformat(value)
+        return True
+    except ValueError:
+        return False
+
 
 
 def resolve_vault_root(vault_root: Path | str | None = None) -> Path:
@@ -65,35 +117,99 @@ def safe_rmw_note(
 ) -> Path:
     """Thread-safe, atomic read-modify-write for a vault Markdown note (0o600).
 
-    Retries up to 4 times if the file's ``mtime_ns`` changes concurrently on
-    disk (e.g. edited in Obsidian at the same moment).
+    Retries up to 4 times if the file changes concurrently on disk. If the
+    conflict persists, leave the note unchanged and raise an error.
     """
     rel_norm = unicodedata.normalize("NFC", rel_path)
     path = Path(vault_root) / rel_norm
     with _storage_lock:
         path.parent.mkdir(parents=True, exist_ok=True)
-        for attempt in range(4):
-            if path.exists():
-                mtime_before = path.stat().st_mtime_ns
-                raw = path.read_text(encoding="utf-8", errors="replace")
-            else:
-                mtime_before = None
-                raw = default_skeleton
+        with _process_lock(path.parent):
+            for _attempt in range(4):
+                before = _snapshot(path)
+                if before is None:
+                    raw = default_skeleton
+                else:
+                    try:
+                        raw = before.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise ValueError(
+                            "The note is not valid UTF-8. Nothing was changed; fix the note in Obsidian and try again."
+                        ) from exc
+                    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
 
-            new_text = transform(raw)
-            if new_text is None:
-                return path
+                new_text = transform(raw)
+                if new_text is None:
+                    return path
 
-            if path.exists():
-                mtime_now = path.stat().st_mtime_ns
-                if mtime_before is not None and mtime_now != mtime_before and attempt < 3:
+                if _snapshot(path) != before:
                     continue
-            elif mtime_before is not None and attempt < 3:
-                continue
+                atomic_write_text(path, new_text, mode=0o600)
+                return path
+    raise ValueError("The note kept changing while saving. Nothing was overwritten; please try again.")
 
-            atomic_write_text(path, new_text, mode=0o600)
-            return path
-    return path
+
+def ensure_rewritable_note(
+    raw: str,
+    header: tuple[str, ...],
+    validate: Callable[[list[str]], bool],
+    *,
+    habits: bool = False,
+) -> list[str]:
+    """Refuse to rewrite a block containing content the parser would discard.
+
+    Returns manually recorded skipped habit rows so they can be preserved.
+    """
+    starts = re.findall(r"^[ \t]*<!--\s*mochi:start\s*-->[ \t]*$", raw, re.MULTILINE)
+    ends = re.findall(r"^[ \t]*<!--\s*mochi:end\s*-->[ \t]*$", raw, re.MULTILINE)
+    before, inner, after = split_mochi_block(raw)
+    error = ValueError(
+        "This note contains manually edited or unrecognized content in Mochi's section. "
+        "Nothing was changed. Fix that section or move personal notes outside the Mochi markers, then try again."
+    )
+    if starts or ends:
+        if len(starts) != 1 or len(ends) != 1 or inner is None:
+            raise error
+    if inner is None:
+        # An existing unmarked note is preserved outside a newly appended block.
+        return []
+
+    seen_header = False
+    seen_separator = False
+    preserved: list[str] = []
+    habit_dates: set[str] = set()
+    for ln in inner.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if habits and not seen_header and re.fullmatch(
+            r"- Current streak: -?\d+ days \| Best streak: -?\d+ days \| Total check-ins: \d+", s
+        ):
+            continue
+        if not (s.startswith("|") and s.endswith("|")):
+            raise error
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if not seen_header:
+            if [c.lower() for c in cells] != [c.lower() for c in header]:
+                raise error
+            seen_header = True
+            continue
+        if not seen_separator:
+            if len(cells) != len(header) or not all(set(c) <= {"-", ":", " "} and "-" in c for c in cells):
+                raise error
+            seen_separator = True
+            continue
+        if len(cells) != len(header) or not valid_iso_date(cells[0]) or not validate(cells):
+            raise error
+        if habits:
+            if cells[0] in habit_dates:
+                raise error
+            habit_dates.add(cells[0])
+            if cells[1].lower() in ("skipped", "missed", "no"):
+                preserved.append(s)
+    if seen_header and not seen_separator:
+        raise error
+    return preserved
 
 
 def read_note_safe(vault_root: Path, rel_path: str) -> str:

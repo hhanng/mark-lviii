@@ -6,7 +6,9 @@ hour totals, and optional evening-before reminders via ``actions/reminder.py``.
 """
 from __future__ import annotations
 
+import math
 import re
+from dataclasses import replace
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -14,6 +16,8 @@ from typing import Any
 
 from life_modules.storage import (
     MOCHI_END,
+    ensure_rewritable_note,
+    valid_iso_date,
     MOCHI_START,
     SHIFTS_REL,
     clean_cell,
@@ -198,7 +202,8 @@ def parse_shift_date(text: str, ref_date: date | None = None) -> str:
 def parse_shift_phrase(phrase: str, ref_date: date | None = None) -> Shift:
     """Parse a natural-language phrase like 'I work Saturday 10 to 6' into a Shift."""
     d_iso = parse_shift_date(phrase, ref_date=ref_date)
-    start, end, hours = parse_time_range(phrase)
+    time_text = re.sub(r"(?<!\w)\d{4}-\d{2}-\d{2}(?!\w)", " ", str(phrase or ""))
+    start, end, hours = parse_time_range(time_text)
     return Shift(date=d_iso, start=start, end=end, hours=hours)
 
 
@@ -227,7 +232,7 @@ def _parse_shifts_from_md(raw: str) -> list[Shift]:
     shifts: list[Shift] = []
     for cols in parse_md_table(body, min_cols=6):
         d_str, _day, start, end, hrs_s, note = cols
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", d_str):
+        if not valid_iso_date(d_str):
             continue
         try:
             hrs = float(hrs_s)
@@ -260,20 +265,68 @@ def load_shifts(vault_root: Path | str | None = None) -> list[Shift]:
     return _parse_shifts_from_md(raw)
 
 
+def _valid_shift_row(cols: list[str]) -> bool:
+    try:
+        start = time.fromisoformat(cols[2])
+        end = time.fromisoformat(cols[3])
+        hours = float(cols[4])
+        return bool(
+            re.fullmatch(r"\d{2}:\d{2}", cols[2])
+            and re.fullmatch(r"\d{2}:\d{2}", cols[3])
+            and end > start
+            and math.isfinite(hours)
+            and hours >= 0
+        )
+    except ValueError:
+        return False
+
+
 def upsert_shift(
     shift: Shift,
     vault_root: Path | str | None = None,
     replace_existing: bool = True,
+    *,
+    preserve_existing: bool = False,
 ) -> tuple[Shift, Path]:
-    """Add or update a Modish shift in ``Công việc/Modish ca làm.md``."""
+    """Add or update a Modish shift in the vault."""
     root = resolve_vault_root(vault_root)
     today_str = datetime.now().strftime("%Y-%m-%d")
+    saved = [shift]
 
     def _transform(raw: str) -> str:
+        ensure_rewritable_note(raw, ("Date", "Day", "Start", "End", "Hours", "Note"), _valid_shift_row)
         existing = _parse_shifts_from_md(raw)
-        if replace_existing:
-            existing = [s for s in existing if s.date != shift.date]
-        existing.append(shift)
+        same_day = [i for i, s in enumerate(existing) if s.date == shift.date]
+        new = shift
+        remove_index = None
+        if preserve_existing:
+            exact = [i for i in same_day if existing[i].start == shift.start and existing[i].end == shift.end]
+            if len(exact) == 1:
+                remove_index = exact[0]
+            else:
+                for i in same_day:
+                    old = existing[i]
+                    if shift.start < old.end and old.start < shift.end:
+                        raise ValueError(
+                            "This shift overlaps an existing shift on the same day. "
+                            "Use edit to change the existing shift."
+                        )
+        elif replace_existing and same_day:
+            if len(same_day) > 1:
+                matches = [i for i in same_day if existing[i].start == shift.start]
+                if len(matches) != 1:
+                    raise ValueError(
+                        "There are several shifts on this day and none has the same start time. "
+                        "Nothing was changed; edit the note in Obsidian."
+                    )
+                remove_index = matches[0]
+            else:
+                remove_index = same_day[0]
+        if remove_index is not None:
+            old = existing.pop(remove_index)
+            new = replace(shift, note=shift.note or old.note)
+        existing.append(new)
+        saved[0] = new
         return replace_mochi_block(
             raw,
             _render_shifts_table(existing),
@@ -281,7 +334,7 @@ def upsert_shift(
         )
 
     path = safe_rmw_note(root, SHIFTS_REL, _transform, default_skeleton=_skeleton(today_str))
-    return shift, path
+    return saved[0], path
 
 
 def remove_shift(shift_date: str, vault_root: Path | str | None = None) -> bool:
@@ -291,6 +344,7 @@ def remove_shift(shift_date: str, vault_root: Path | str | None = None) -> bool:
     removed = [False]
 
     def _transform(raw: str) -> str | None:
+        ensure_rewritable_note(raw, ("Date", "Day", "Start", "End", "Hours", "Note"), _valid_shift_row)
         existing = _parse_shifts_from_md(raw)
         kept = [s for s in existing if s.date != shift_date]
         if len(kept) == len(existing):

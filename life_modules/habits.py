@@ -14,6 +14,8 @@ from typing import Any
 
 from life_modules.storage import (
     DIR_HABITS,
+    ensure_rewritable_note,
+    valid_iso_date,
     MOCHI_END,
     MOCHI_START,
     clean_cell,
@@ -139,7 +141,7 @@ def _parse_checkins_from_md(raw: str) -> list[tuple[str, str]]:
     by_date: dict[str, str] = {}
     for cols in parse_md_table(body, min_cols=3):
         d_str, status, note = cols
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", d_str):
+        if not valid_iso_date(d_str):
             continue
         if status.strip().lower() in ("skipped", "missed", "no"):
             continue
@@ -161,7 +163,7 @@ def _render_habit_block(checkins: list[tuple[str, str]], ref_date: date | None =
     return "\n".join(lines)
 
 
-def _find_existing_habit_rel(vault_root: Path, query: str) -> tuple[str, str] | None:
+def _find_existing_habit_rel(vault_root: Path, query: str, *, exact_only: bool = False) -> tuple[str, str] | None:
     """Match a habit name (exact or substring, accent-insensitive) in ``Thói quen/``."""
     habits_dir = vault_root / DIR_HABITS
     if not habits_dir.is_dir():
@@ -180,6 +182,8 @@ def _find_existing_habit_rel(vault_root: Path, query: str) -> tuple[str, str] | 
             return name, rel
         if want in nf or nf in want:
             partial.append((name, rel))
+    if exact_only:
+        return None
     return partial[0] if len(partial) == 1 else None
 
 
@@ -197,7 +201,7 @@ def define_habits(
     today_str = datetime.now().strftime("%Y-%m-%d")
     results: list[tuple[str, Path]] = []
     for name in names:
-        existing = _find_existing_habit_rel(root, name)
+        existing = _find_existing_habit_rel(root, name, exact_only=True)
         if existing:
             ex_name, ex_rel = existing
             results.append((ex_name, root / ex_rel))
@@ -222,8 +226,7 @@ def check_in_habit(
 ) -> tuple[HabitStatus, Path]:
     """Record a check-in for a habit (auto-creating its note if not yet defined)."""
     root = resolve_vault_root(vault_root)
-    d_str = check_date or (ref_date or datetime.now().date()).isoformat()
-    date.fromisoformat(d_str)
+    d_str = date.fromisoformat(check_date or (ref_date or datetime.now().date()).isoformat()).isoformat()
     today_str = (ref_date or datetime.now().date()).isoformat()
 
     matched = _find_existing_habit_rel(root, habit_name)
@@ -236,13 +239,22 @@ def check_in_habit(
     updated_checkins: list[tuple[str, str]] = []
 
     def _transform(raw: str) -> str:
+        skipped = ensure_rewritable_note(
+            raw, ("Date", "Status", "Note"),
+            lambda cols: cols[1].lower() in ("done", "skipped", "missed", "no"),
+            habits=True,
+        )
         existing = dict(_parse_checkins_from_md(raw))
-        existing[d_str] = clean_cell(note)
+        existing[d_str] = clean_cell(note) or existing.get(d_str, "")
         ordered = sorted(existing.items())
         updated_checkins[:] = ordered
+        rendered = _render_habit_block(ordered, ref_date=ref_date or date.fromisoformat(d_str))
+        retained = [row for row in skipped if row.strip("|").split("|")[0].strip() != d_str]
+        if retained:
+            rendered += "\n" + "\n".join(retained)
         return replace_mochi_block(
             raw,
-            _render_habit_block(ordered, ref_date=ref_date or date.fromisoformat(d_str)),
+            rendered,
             frontmatter_updates={"updated": today_str},
         )
 
