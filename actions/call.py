@@ -1,0 +1,78 @@
+"""Start a FaceTime video, FaceTime audio or phone call (macOS).
+
+People are resolved the same way as for iMessage. macOS asks the user to press
+Call before anything rings, which is the confirmation.
+"""
+from __future__ import annotations
+
+import platform
+import subprocess
+from urllib.parse import quote
+
+from actions import imessage
+from core import outcome
+
+_SCHEMES = {"video": "facetime", "audio": "facetime-audio", "phone": "tel"}
+
+
+def _handle(contact: str):
+    entry = imessage._entry("people", contact)
+    if entry and entry.get("handles"):
+        phones = [h for h in entry["handles"] if "@" not in h]
+        return (phones or entry["handles"])[0], entry["name"], None
+    person, err = imessage._resolve_person(entry["name"] if entry else contact)
+    return (None, "", err) if err else (person["handle"], person["name"], None)
+
+
+def call(parameters: dict, player=None) -> str:
+    p = parameters or {}
+    contact = str(p.get("contact") or "").strip()
+    kind = str(p.get("kind") or "video").strip().lower()
+    if platform.system() != "Darwin":
+        return outcome.failed("call", "only macOS is supported")
+    if not contact or kind not in _SCHEMES:
+        return outcome.ask("call", "Who should I call, and video, audio or phone?")
+    if imessage._entry("groups", contact):
+        return outcome.failed("call", "group calls cannot be started from here; call one person")
+    try:
+        handle, name, err = _handle(contact)
+    except Exception as e:
+        return outcome.failed("call", f"{type(e).__name__}: {e}")
+    if err:
+        return err
+    if kind == "phone" and "@" in handle:
+        try:
+            phones = [p for p in imessage._contacts(name) if p["handle"].startswith("+")]
+        except Exception as e:
+            return outcome.failed("call", f"{type(e).__name__}: {e}")
+        if len(phones) > 1:
+            return outcome.ask("call", "which number is meant?",
+                               matches=", ".join(f"{p['name']} ({p['handle']})" for p in phones[:5]))
+        handle = phones[0]["handle"] if phones else handle
+    if kind == "phone" and "@" in handle:
+        return outcome.failed("call", f"no phone number saved for {name}; try FaceTime")
+    url = f"{_SCHEMES[kind]}://{quote(handle, safe='+@.')}"
+    if subprocess.run(["open", url], timeout=10).returncode != 0:
+        return outcome.failed("call", "macOS could not start the call")
+    return outcome.unverified("call", "the Mac is asking to confirm; the user presses Call",
+                              to=name, kind=kind)
+
+
+TOOL = {
+    "name": "call",
+    "description": (
+        "Call someone: kind video = FaceTime (default), audio = FaceTime audio, phone = phone "
+        "call through the iPhone. contact = the name or nickname exactly as the user says it "
+        "('chú', 'dì'), or a number."
+    ),
+    "tier": "core",
+    "parameters": {
+        "type": "OBJECT",
+        "properties": {
+            "contact": {"type": "STRING"},
+            "kind": {"type": "STRING", "enum": ["video", "audio", "phone"]},
+        },
+        "required": ["contact"],
+    },
+    "handler": call,
+}

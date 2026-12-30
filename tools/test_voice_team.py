@@ -111,19 +111,43 @@ read_back(); confirm.voice_turn("đừng gửi", ""); time.sleep(0.1); assert ap
 imessage.imessage({"action": "send", "contact": "+12145550100", "text": "hi"})
 read_back(); confirm.voice_turn("ok gửi đi", ""); time.sleep(0.1); assert approved == [7]
 
-# A yes counts at once, and the model sending again neither asks nor sends twice.
+# A yes counts at once, and the model calling the tool again neither asks nor sends twice.
 approved.clear()
-imessage._rpc = lambda action, *_a, **_k: {"id": 7} if action == "draft_create" else {}
-again = {"action": "send", "contact": "+12145550100", "text": "again"}
-imessage.imessage(again); confirm.voice_early("ok"); time.sleep(0.1)
+made = []
+imessage.search_and_download_gif = lambda q: made.append(q) or Path(f"/tmp/{q}-{len(made)}.gif")
+gif = {"action": "send_gif", "contact": "+12145550100", "gif_query": "cat"}
+imessage.imessage(gif); confirm.voice_early("ok"); time.sleep(0.1)
 assert approved == [], "a yes before the question was spoken"
 read_back()
-assert "Already asked" in imessage.imessage(again)
+assert "Already asked" in imessage.imessage(gif) and made == ["cat"], "no second GIF while waiting"
 confirm.voice_early("ok đổi thành"); time.sleep(0.1); assert approved == [], "not a plain yes"
 confirm.voice_early("Sent."); time.sleep(0.1); assert approved == [7]
-assert "[CONFIRMED]" in imessage.imessage(again)
+assert "[CONFIRMED]" in imessage.imessage(gif) and made == ["cat"]
+confirm.voice_turn("Sent.", "Đang gửi."); time.sleep(0.1); assert approved == [7], "one yes sends once"
 confirm.new_utterance()
-assert "NOT done yet" in imessage.imessage(again), "asking for it again later asks again"
+assert "NOT done yet" in imessage.imessage(gif), "asking for it again later asks again"
+read_back(); confirm.voice_early("đừng"); time.sleep(0.1)
+assert approved == [7] and not confirm.pending_title()
+imessage._rpc = real_rpc
+
+# Someone with no chat is found in Apple Contacts. Nothing here may really dial.
+from actions import call
+opened = []
+call.subprocess = type("S", (), {"run": staticmethod(lambda argv, **k: opened.append(argv[1]) or type("R", (), {"returncode": 0}))})
+imessage._book = lambda: {}
+book = {"Dr Test": ["(214) 555-0100", "dr@example.com"], "Two Test": ["2145550101", "+84 912 345 678"],
+        "Mail Test": ["m@example.com"], "Odd Test": ["5550100"]}
+imessage._rpc = lambda action, params, **_k: (
+    {"chats": []} if action == "imsg_list_chats" else
+    {"readable": True, "contacts": [{"name": n, "handles": h} for n, h in book.items() if n == params["query"]]})
+call.call({"contact": "Dr Test", "kind": "phone"}); assert opened == ["tel://+12145550100"]
+call.call({"contact": "Mail Test"}); assert opened[1:] == ["facetime://m@example.com"]
+assert "status=ask" in call.call({"contact": "Two Test", "kind": "phone"})
+assert "country code" in call.call({"contact": "Odd Test", "kind": "phone"})
+assert "status=ask" in call.call({"contact": "Nobody", "kind": "phone"})
+assert "status=failed" in call.call({"contact": "Mail Test", "kind": "phone"})
+imessage._rpc = lambda action, *_a, **_k: {"chats": []} if action == "imsg_list_chats" else {"readable": False}
+assert "Full Disk Access" in call.call({"contact": "Dr Test"}) and len(opened) == 2
 imessage._rpc = real_rpc
 
 print("all passed")

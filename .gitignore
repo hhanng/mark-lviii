@@ -51,3 +51,12 @@ desktop.ini
 logs/
 downloads/
 screenshots/
+
+# Owner-only prompt lines
+config/personal_prompt.txt
+
+# Local runtime state, never shared
+memory/routines.json
+memory/ai_jobs/
+cloud_state/
+config/people.json
