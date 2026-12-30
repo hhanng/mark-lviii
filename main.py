@@ -1105,7 +1105,9 @@ class JarvisLive:
             from memory.memory_manager import get_vault
             recent = await asyncio.to_thread(format_recent, 8)
             vault = await asyncio.to_thread(get_vault, False)
-            if vault is not None and recent and "No recent activity" not in recent:
+            from core import secguard
+            if (vault is not None and recent and "No recent activity" not in recent
+                    and not secguard.is_turn_tainted()):
                 await asyncio.to_thread(vault.log_evening_summary, recent[:500])
                 print("[Obsidian] Evening summary logged to daily note.")
         except Exception as e:

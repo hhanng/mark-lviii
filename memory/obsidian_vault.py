@@ -82,20 +82,16 @@ _FACT_META_RE = re.compile(
 _BULLET_KV_RE = re.compile(r"^\s*[-*]\s+\*\*(?P<label>[^*]+)\*\*\s*:\s*(?P<val>.+?)\s*$")
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 
-# Comprehensive phone number detector:
-# - International +1 / +84 / +xx with optional parens/spaces/dots/dashes
-# - US (555) 010-9999 or 555-010-9999 or 555.010.9999 or 555 010 9999
-# - VN 03x/05x/07x/08x/09x with optional separators
-# - Contiguous 10-digit (e.g. 5550109999) or 11-digit starting with 1 (e.g. 15550109999)
+# Phone-like spans: optional +, then digits with spaces/dots/dashes/parens.
+# A candidate is a phone number when it holds 10 to 15 digits. Dates such as
+# 2026-12-30 have only 8 digits and are left alone.
 _PHONE_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:"
-    r"\+\d{1,3}[\s.\-]?(?:\(\d{1,4}\)[\s.\-]?)?(?:\d[\s.\-]?){7,12}\d"
-    r"|\(\d{3}\)[\s.\-]?\d{3}[\s.\-]?\d{4}"
-    r"|\d{3}[\s.\-]\d{3}[\s.\-]\d{4}"
-    r"|0[35789]\d[\s.\-]?\d{3}[\s.\-]?\d{4}"
-    r"|1?[2-9]\d{9}"
-    r")(?![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_])(\+?\d[\d\s.\-()]{8,20}\d)(?![A-Za-z0-9_])"
 )
+
+
+def _phone_digit_count(text: str) -> int:
+    return sum(ch.isdigit() for ch in text)
 
 _UNTRUSTED_SOURCES = {"inbox", "chat", "pasted_chat", "external", "web", "email", "imessage", "github"}
 _PASTED_CHAT_MARKERS = ("<<<untrusted", "```chat", "> [chat]", "[pasted chat]", "begin forwarded message", "forwarded message")
@@ -169,16 +165,32 @@ def sanitize_external_text(text: str) -> str:
     return s
 
 
+def _is_phone_span(span: str) -> bool:
+    digits = _phone_digit_count(span)
+    if span.lstrip().startswith("+"):
+        return 10 <= digits <= 15
+    # Bare numbers: 10 digits, or 11 digits with a leading country code 1.
+    # Longer digit runs are timestamps / ids, not phone numbers.
+    return digits == 10 or (digits == 11 and span.lstrip("+").lstrip().startswith("1"))
+
+
 def contains_phone_number(text: str) -> bool:
-    return bool(_PHONE_RE.search(str(text or "")))
+    for match in _PHONE_RE.finditer(str(text or "")):
+        if _is_phone_span(match.group(1)):
+            return True
+    return False
 
 
 def scrub_phone_numbers(text: str) -> str:
     """Remove phone numbers from vault text (numbers stay in Contacts / Hub)."""
     raw = str(text or "")
-    if not _PHONE_RE.search(raw):
-        return raw
-    return _PHONE_RE.sub("[số điện thoại xem trong Danh bạ/Hub]", raw)
+
+    def _replace(match: re.Match[str]) -> str:
+        if _is_phone_span(match.group(1)):
+            return "[số điện thoại xem trong Danh bạ/Hub]"
+        return match.group(0)
+
+    return _PHONE_RE.sub(_replace, raw)
 
 
 def sanitize_filename(name: str, fallback: str = "Ghi chú") -> str:
@@ -1013,15 +1025,19 @@ class ObsidianVault:
             # Re-check mtime before replacing so concurrent Obsidian saves are not clobbered
             if path.exists():
                 mtime_now = path.stat().st_mtime_ns
-                if mtime_before is not None and mtime_now != mtime_before and attempt < 3:
+                if mtime_before is not None and mtime_now != mtime_before:
+                    if attempt < 3:
+                        continue
+                    raise RuntimeError(f"vault note changed during write: {rel}")
+            elif mtime_before is not None:
+                if attempt < 3:
                     continue
-            elif mtime_before is not None and attempt < 3:
-                continue
+                raise RuntimeError(f"vault note disappeared during write: {rel}")
 
             atomic_write_text(path, new_text, mode=0o600)
             self._mtime_cache.pop(unicodedata.normalize("NFC", rel), None)
             return path
-        return path
+        raise RuntimeError(f"vault note could not be written: {rel}")
 
     # ── Structured memory API (for memory_manager.py) ────────────────────────
 
@@ -1850,7 +1866,10 @@ class ObsidianVault:
             try:
                 raw = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
-                return []
+                # Never treat an unreadable notes file as empty: a later save
+                # would wipe notes that are still on disk.
+                self.last_read_ok = False
+                raise
             _, inner, _ = split_mochi_block(raw)
             rows: list[dict[str, str]] = []
             for ln in (inner or "").splitlines():

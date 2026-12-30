@@ -372,7 +372,7 @@ def format_memory_for_prompt(memory: dict | None, query: str = "") -> str:
 
     def _add_id_line(label_key: str, line: str) -> None:
         nonlocal id_used
-        if id_used + len(line) + 1 <= PROMPT_IDENTITY_CHARS or not core_lines:
+        if id_used + len(line) + 1 <= PROMPT_IDENTITY_CHARS:
             core_lines.append(line)
             id_used += len(line) + 1
         else:
@@ -739,7 +739,9 @@ def save_session_summary(summary: str, language: str = "") -> None:
     vault = get_vault(create_if_missing=False)
     if vault is not None:
         try:
-            vault.log_evening_summary(summary)
+            from core import secguard
+            if not secguard.is_turn_tainted():
+                vault.log_evening_summary(summary)
         except Exception as e:
             print(f"[Memory] ⚠️ Daily note evening summary failed: {e}")
 

@@ -26,7 +26,10 @@ def _vault_if_active():
 def _load() -> list[dict]:
     vault = _vault_if_active()
     if vault is not None:
-        return vault.load_quick_notes()
+        try:
+            return vault.load_quick_notes()
+        except OSError as exc:
+            raise RuntimeError(f"quick notes unreadable: {exc}") from exc
     if not _PATH.exists():
         return []
     try:
@@ -52,7 +55,10 @@ def notes(parameters: dict, player=None) -> str:
     query = str(p.get("query") or text).strip()
     note_id = str(p.get("id") or "").strip()
     with _lock:
-        rows = _load()
+        try:
+            rows = _load()
+        except Exception as exc:
+            return outcome.failed("notes", f"notes could not be read: {exc}")
         if action == "add":
             if not text:
                 return outcome.failed("notes", "add needs the note text")

@@ -69,9 +69,10 @@ def briefing(parameters: dict, player=None) -> str:
             note = _notify(text)
             record("briefing", text[:200], notify=note)
             try:
+                from core import secguard
                 from memory.memory_manager import get_vault
                 vault = get_vault(create_if_missing=False)
-                if vault is not None:
+                if vault is not None and not secguard.is_turn_tainted():
                     vault.log_morning_briefing(built.get("lines") or [text])
             except Exception:
                 pass
