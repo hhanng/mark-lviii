@@ -24,6 +24,12 @@ def mail(parameters: dict, player=None) -> str:
             subject = str(p.get("subject") or "").strip() or "(no subject)"
             body = str(p.get("body") or p.get("text") or "").strip()
             commanded = bool(p.get("commanded"))
+            try:
+                from core.owner_turn import asked_to_send
+                if commanded and not asked_to_send():
+                    commanded = False
+            except Exception:
+                commanded = False
             if not to or not body:
                 return outcome.failed("mail", "send needs to and body")
             from core.recipient import verified_handle

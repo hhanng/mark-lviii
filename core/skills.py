@@ -66,6 +66,12 @@ def discover(project: Path | None = None) -> list[dict]:
         if not root.is_dir():
             continue
         for path in sorted(root.rglob("SKILL.md")):
+            try:
+                resolved = path.resolve()
+                if path.is_symlink() or root.resolve() not in resolved.parents:
+                    continue
+            except OSError:
+                continue
             name = path.parent.name
             if name in seen or not _NAME.match(name):
                 continue

@@ -106,10 +106,11 @@ def is_risky(command: str) -> bool:
 
 
 def run_command(root: Path, command: str, timeout: int = 120) -> dict:
+    from core.policy import argv
     command = (command or "").strip()
     if not command:
         raise ValueError("empty command")
-    res = subprocess.run(command, shell=True, cwd=str(root), capture_output=True,
+    res = subprocess.run(argv(command), shell=False, cwd=str(root), capture_output=True,
                          text=True, timeout=timeout, env={**os.environ})
     return {"returncode": res.returncode, "stdout": (res.stdout or "")[-4000:],
             "stderr": (res.stderr or "")[-2000:]}

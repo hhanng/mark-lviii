@@ -21,7 +21,9 @@ def pending() -> bool:
 
 
 def start(kind: str, readback: str, commit: Callable[[], str], cancel: Callable[[], str] | None = None,
-          seconds: float = WINDOW_SECONDS) -> str:
+          seconds: float | None = None) -> str:
+    if seconds is None:
+        seconds = WINDOW_SECONDS
     global _pending
     with _lock:
         _pending = {

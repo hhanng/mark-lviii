@@ -386,7 +386,7 @@ def _hub_tools() -> set[str]:
 
 
 def _owner_send_tool(names: set[str]) -> str:
-    for name in ("owner_send", "send_owner", "commanded_send", "imsg_owner_send",
+    for name in ("send_now", "owner_send", "send_owner", "commanded_send", "imsg_owner_send",
                  "send_with_cancel", "draft_send_now"):
         if name in names:
             return name
@@ -400,7 +400,7 @@ def _owner_send_tool(names: set[str]) -> str:
 
 
 def _cancel_tool(names: set[str]) -> str:
-    for name in ("cancel_send", "send_cancel", "undo_send", "owner_cancel", "cancel_pending_send"):
+    for name in ("send_cancel", "cancel_send", "undo_send", "owner_cancel", "cancel_pending_send"):
         if name in names:
             return name
     for name in names:
@@ -474,20 +474,39 @@ def _send(contact: str, text: str = "", attachment_path: str = "", summary_label
     send_tool = _owner_send_tool(names)
     if commanded and send_tool and not attachment_path:
         from core import cancel_window
+        from core.imessage_hub import owner_command_token
+        from core.owner_turn import asked_to_send
 
-        def commit() -> str:
-            return str(_rpc(send_tool, {
-                "recipient_handle": person["handle"], "recipient_name": person["name"],
-                "chat_id": person["chat_id"], "body": text,
-            }, timeout=90))
+        # The model cannot supply this token. Only an owner voice/text turn may attach it.
+        token = owner_command_token() if asked_to_send() else ""
+        if not token:
+            commanded = False
+        else:
+            held = {"draft_id": None}
 
-        def cancel() -> str:
-            tool = _cancel_tool(names)
-            if tool:
-                _rpc(tool, {"recipient_handle": person["handle"]})
-            return f"Đã hủy, chưa gửi cho {person['name']} ({person['handle']})."
+            def commit() -> str:
+                params = {
+                    "recipient": contact,
+                    "recipient_handle": person["handle"],
+                    "recipient_name": person["name"],
+                    "body": text,
+                    "owner_commanded": True,
+                    "owner_token": token,
+                }
+                res = _rpc(send_tool, params, timeout=90)
+                if isinstance(res, dict):
+                    held["draft_id"] = res.get("draft_id") or res.get("id")
+                return "sent"
 
-        return cancel_window.start("imessage", readback, commit, cancel)
+            def cancel() -> str:
+                tool = _cancel_tool(names)
+                if tool and held.get("draft_id") is not None:
+                    _rpc(tool, {"draft_id": int(held["draft_id"])})
+                elif tool:
+                    _rpc(tool, {"recipient_handle": person["handle"]})
+                return f"Đã hủy, chưa gửi cho {person['name']} ({person['handle']})."
+
+            return cancel_window.start("imessage", readback, commit, cancel)
 
     res = confirm.request(
         key="imessage_gif" if attachment_path else "imessage",
@@ -502,7 +521,10 @@ def _send(contact: str, text: str = "", attachment_path: str = "", summary_label
 
 
 def imessage(parameters: dict, player=None) -> str:
-    p = parameters or {}
+    p = dict(parameters or {})
+    # A model, skill, or tool result must not be able to present the owner token.
+    p.pop("owner_token", None)
+    p.pop("owner_command_token", None)
     action = str(p.get("action") or "").strip().lower()
     contact = str(p.get("contact") or "").strip()
     text = str(p.get("text") or "").strip()
@@ -510,6 +532,12 @@ def imessage(parameters: dict, player=None) -> str:
     caption = str(p.get("caption") or "").strip()
     attachment_path = str(p.get("attachment_path") or "").strip()
     commanded = bool(p.get("commanded"))
+    try:
+        from core.owner_turn import asked_to_send
+        if commanded and not asked_to_send():
+            commanded = False
+    except Exception:
+        commanded = False
     uncertain = bool(p.get("uncertain"))
     same = "|".join((action, contact, text, gif_query, caption, attachment_path)).casefold()
     try:

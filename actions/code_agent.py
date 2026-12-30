@@ -75,7 +75,11 @@ def code_agent(parameters: dict, player=None) -> str:
             cmd = str(p.get("command") or "").strip()
             if action == "test" and not cmd:
                 cmd = cw.detect_test_command(root)
-            if cw.is_risky(cmd):
+            from core.policy import is_safe_command, shell_blocked
+            blocked = shell_blocked(cmd)
+            if blocked:
+                return outcome.failed("code_agent", blocked)
+            if cw.is_risky(cmd) or not is_safe_command(cmd):
                 def run() -> str:
                     result = cw.run_command(root, cmd, timeout=int(p.get("timeout") or 180))
                     activity.record("code_agent", f"ran risky: {cmd}", code=result["returncode"])
