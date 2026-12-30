@@ -156,14 +156,26 @@ imessage._rpc = real_rpc
 
 # Someone with no chat is found in Apple Contacts. Nothing here may really dial.
 from actions import call
+from core import imessage_hub
 opened = []
 call.subprocess = type("S", (), {"run": staticmethod(lambda argv, **k: opened.append(argv[1]) or type("R", (), {"returncode": 0}))})
 imessage._book = lambda: {}
 book = {"Dr Test": ["(214) 555-0100", "dr@example.com"], "Two Test": ["2145550101", "+84 912 345 678"],
         "Mail Test": ["m@example.com"], "Odd Test": ["5550100"]}
-imessage._rpc = lambda action, params, **_k: (
-    {"chats": []} if action == "imsg_list_chats" else
-    {"readable": True, "contacts": [{"name": n, "handles": h} for n, h in book.items() if n == params["query"]]})
+
+def _stub_hub(action, params=None, timeout=30):
+    params = params or {}
+    if action == "imsg_list_chats":
+        return {"chats": []}
+    if action == "contacts_search":
+        query = params.get("query")
+        return {"readable": True, "contacts": [
+            {"name": n, "handles": h} for n, h in book.items() if n == query]}
+    raise RuntimeError(f"unexpected hub call {action}")
+
+# Hermetic: neither the action nor the hub client may reach a real daemon.
+imessage._rpc = _stub_hub
+imessage_hub.call = _stub_hub
 import platform
 if platform.system() == "Darwin":
     call.call({"contact": "Dr Test", "kind": "phone"}); assert opened == ["tel://+12145550100"]

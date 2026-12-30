@@ -42,6 +42,15 @@ def _handle(contact: str):
             return None, "", outcome.ask(
                 "call", "which number is meant?",
                 matches=", ".join(f"{p['name']} ({p['handle']})" for p in phones[:5]))
+        # FaceTime can use an email when the contact has no phone number.
+        emails = [p for p in found if "@" in str(p.get("handle") or "")]
+        if not phones and len(emails) == 1:
+            return emails[0]["handle"], emails[0]["name"], None
+        local = [p for p in found if "@" not in str(p.get("handle") or "")
+                 and not str(p.get("handle") or "").startswith("+")]
+        if len(local) == 1:
+            return None, "", outcome.ask(
+                "call", f"which country code does {local[0]['handle']} have?")
         return None, "", err
     return person["handle"], person["name"], None
 
