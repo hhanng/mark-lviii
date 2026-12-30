@@ -1,9 +1,19 @@
 import json
+import os
 import re
 from datetime import datetime
 from threading import RLock
 from pathlib import Path
 import sys
+
+from memory.obsidian_vault import (
+    FACT_CATEGORIES,
+    MIGRATION_MARKER_REL,
+    ObsidianVault,
+    fold_vi as _fold_vi,
+    migrate_json_to_vault,
+    normalize_key,
+)
 
 
 def get_base_dir() -> Path:
@@ -12,50 +22,91 @@ def get_base_dir() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-BASE_DIR         = get_base_dir()
-MEMORY_PATH      = BASE_DIR / "memory" / "long_term.json"
+BASE_DIR          = get_base_dir()
+_DEFAULT_MEM_PATH = BASE_DIR / "memory" / "long_term.json"
+MEMORY_PATH       = _DEFAULT_MEM_PATH
+# Optional explicit vault override for tests (Path | str | None).
+# When None:
+#   - if MEMORY_PATH was overridden by a test, Obsidian is bypassed (JSON-only hermetic mode)
+#   - otherwise uses MOCHI_OBSIDIAN_VAULT env or config_manager.get_obsidian_vault_path()
+VAULT_PATH: Path | str | None = None
+_vault_cache: tuple[Path, ObsidianVault] | None = None
+
 _lock            = RLock()   # held across load-change-save, so two savers never lose a fact
 MAX_VALUE_LENGTH = 380
 
-# ── Why there are two very different numbers here ────────────────────────────
-#
-# There used to be one: MEMORY_MAX_CHARS = 2200, applied to the whole store. It
-# was a *storage* limit, and it existed only because the entire memory was
-# pasted into the system prompt on every connect — so growing the memory grew
-# every single request. When it filled, _trim_to_limit() deleted the oldest
-# entries and printed one line to a console nobody reads. A memory described as
-# "deeply remembers projects, preferences and personal context" was in practice
-# two pages long, and quietly forgot your sister's name after a few weeks.
-#
-# Storage and prompt budget are now separate concerns:
-#
-#   MEMORY_MAX_CHARS  — a runaway guard, not a feature limit. Nothing normal
-#                       reaches it; a bug writing in a loop does.
-#   PROMPT_CORE_CHARS — what actually rides in the system prompt every session.
-#                       Smaller than the old whole-memory dump, so sessions
-#                       start *faster* than before, not slower.
-#
-# Everything above the core stays on disk and is fetched on demand by the
-# recall_memory tool — see search_memory() and format_memory_for_prompt().
-MEMORY_MAX_CHARS  = 200_000
-PROMPT_CORE_CHARS = 900
-PROMPT_INDEX_CHARS = 420
-# Most entries any one category may contribute to the core block, so a person
-# with forty stored preferences still gets their sister into the prompt.
+# Storage and prompt budget are separate concerns:
+#   MEMORY_MAX_CHARS     — a runaway guard, not a feature limit.
+#   PROMPT_ABOUT_CHARS   — owner-written Về tôi.md budget.
+#   PROMPT_IDENTITY_CHARS — structured identity fields budget.
+#   PROMPT_CORE_CHARS    — recent/relevant facts budget.
+#   PROMPT_INDEX_CHARS   — table of contents of remaining keys & vault notes.
+MEMORY_MAX_CHARS      = 200_000
+PROMPT_ABOUT_CHARS    = 650
+PROMPT_IDENTITY_CHARS = 500
+PROMPT_CORE_CHARS     = 900
+PROMPT_INDEX_CHARS    = 420
 PROMPT_MAX_PER_CATEGORY = 6
 
-def _empty_memory() -> dict:
-    return {
-        "identity":      {},
-        "preferences":   {},
-        "projects":      {},
-        "relationships": {},
-        "wishes":        {},
-        "notes":         {},
-        "instructions":  {},
-    }
 
-def load_memory() -> dict:
+def get_vault(create_if_missing: bool = False) -> ObsidianVault | None:
+    """Return the active ObsidianVault, or None when running in JSON-only mode.
+
+    When a vault is active and has not yet been migrated (no migration marker),
+    automatically runs the one-time idempotent migration from long_term.json
+    and notes.json (creating timestamped backups first) so an empty vault
+    never masks existing JSON memory.
+    """
+    global _vault_cache
+    target: Path | None = None
+    if VAULT_PATH is not None:
+        raw = str(VAULT_PATH).strip()
+        if not raw:
+            return None
+        target = Path(raw).expanduser()
+    elif MEMORY_PATH != _DEFAULT_MEM_PATH:
+        # Hermetic test overriding MEMORY_PATH directly without a temp vault.
+        return None
+    else:
+        env_v = os.environ.get("MOCHI_OBSIDIAN_VAULT", "").strip()
+        if env_v:
+            target = Path(env_v).expanduser()
+        else:
+            try:
+                from memory.config_manager import get_obsidian_vault_path
+                target = get_obsidian_vault_path()
+            except Exception:
+                target = Path.home() / "Mochi Brain"
+
+    if target is None:
+        return None
+    if not create_if_missing and not target.is_dir():
+        return None
+    with _lock:
+        if _vault_cache is not None and _vault_cache[0] == target:
+            v = _vault_cache[1]
+        else:
+            v = ObsidianVault(target)
+            _vault_cache = (target, v)
+        if create_if_missing and not target.is_dir():
+            v.ensure_initialized()
+        # One-time auto-migration if vault exists without a migration marker
+        marker = target / MIGRATION_MARKER_REL
+        if target.is_dir() and not marker.exists():
+            notes_json = MEMORY_PATH.with_name("notes.json")
+            if MEMORY_PATH.exists() or notes_json.exists():
+                try:
+                    migrate_json_to_vault(MEMORY_PATH, target, notes_json_path=notes_json)
+                except Exception as e:
+                    print(f"[Memory] ⚠️ Auto-migration skipped: {e}")
+        return v
+
+
+def _empty_memory() -> dict:
+    return {cat: {} for cat in FACT_CATEGORIES}
+
+
+def _load_json_raw() -> dict:
     if not MEMORY_PATH.exists():
         return _empty_memory()
     with _lock:
@@ -70,7 +121,6 @@ def load_memory() -> dict:
             return _empty_memory()
         except Exception as e:
             print(f"[Memory] ⚠️ Load error: {e}")
-            # The next save would write over it, so keep what is there.
             try:
                 backup = MEMORY_PATH.with_name(
                     f"{MEMORY_PATH.name}.broken-{datetime.now():%Y%m%d-%H%M%S}")
@@ -80,9 +130,65 @@ def load_memory() -> dict:
                 pass
             return _empty_memory()
 
+
+def _write_json_atomic(memory: dict) -> None:
+    MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(memory, indent=2, ensure_ascii=False)
+    with _lock:
+        tmp = MEMORY_PATH.with_name(MEMORY_PATH.name + ".tmp")
+        try:
+            tmp.touch(mode=0o600)
+            tmp.chmod(0o600)
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, MEMORY_PATH)
+        except OSError:
+            MEMORY_PATH.write_text(payload, encoding="utf-8")
+            try:
+                MEMORY_PATH.chmod(0o600)
+            except OSError:
+                pass
+
+
+def load_json_section(section: str, default=None):
+    """Read a runtime-state section (sessions, monitors, routines) from JSON."""
+    data = _load_json_raw()
+    val = data.get(section)
+    if val is None:
+        return {} if default is None else default
+    return val
+
+
+def save_json_section(section: str, value) -> None:
+    """Atomically persist a runtime-state section in long_term.json."""
+    with _lock:
+        data = _load_json_raw()
+        data[section] = value
+        _write_json_atomic(data)
+
+
+def load_memory() -> dict:
+    """Load long-term memory.
+
+    When an Obsidian vault is active, the vault is the source of truth for the
+    7 long-term fact categories (auto-reloaded on file mtime changes), while
+    runtime sections (sessions, monitors, etc.) come from long_term.json.
+    """
+    with _lock:
+        json_data = _load_json_raw()
+        vault = get_vault(create_if_missing=False)
+        if vault is None:
+            return json_data
+        vault_facts = vault.load_facts_dict()
+        merged = dict(json_data)
+        for cat in FACT_CATEGORIES:
+            merged[cat] = vault_facts.get(cat, {})
+        return merged
+
+
 def _all_entries(memory: dict) -> list[tuple]:
     entries = []
-    for cat, items in memory.items():
+    for cat in FACT_CATEGORIES:
+        items = memory.get(cat)
         if not isinstance(items, dict):
             continue
         for key, entry in items.items():
@@ -91,8 +197,6 @@ def _all_entries(memory: dict) -> list[tuple]:
     return entries
 
 
-# Set by main.py so a trim can reach the activity log. Deleting something a
-# person told you and mentioning it only on stdout is how a memory loses trust.
 _trim_notifier = None
 
 
@@ -124,33 +228,26 @@ def _trim_to_limit(memory: dict) -> dict:
             pass
     return memory
 
+
 def save_memory(memory: dict) -> None:
     if not isinstance(memory, dict):
         return
-    import os
     memory = _trim_to_limit(memory)
-    MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(memory, indent=2, ensure_ascii=False)
     with _lock:
-        tmp = MEMORY_PATH.with_name(MEMORY_PATH.name + ".tmp")
-        try:
-            tmp.touch(mode=0o600)
-            tmp.chmod(0o600)
-            tmp.write_text(payload, encoding="utf-8")
-            os.replace(tmp, MEMORY_PATH)
-        except OSError:
-            MEMORY_PATH.write_text(payload, encoding="utf-8")
-            try:
-                MEMORY_PATH.chmod(0o600)
-            except OSError:
-                pass
+        vault = get_vault(create_if_missing=False)
+        if vault is not None:
+            vault.sync_all_facts(memory)
+            # Only overwrite JSON cache if the vault read cleanly
+            if not vault.last_read_ok:
+                return
+        _write_json_atomic(memory)
     _write_markdown(memory)
 
 
 def _write_markdown(memory: dict) -> None:
-    """A plain markdown copy the owner can read and edit."""
+    """A plain markdown backup copy beside long_term.json."""
     path = MEMORY_PATH.with_name("long_term.md")
-    lines = ["# Mochi memory", "", "Edit this file or `long_term.json`. Mochi reads the JSON.", ""]
+    lines = ["# Mochi memory", "", "Backup mirror of long_term.json. Primary store is the Obsidian vault when enabled.", ""]
     for cat, items in memory.items():
         if not isinstance(items, dict) or not items:
             continue
@@ -201,14 +298,27 @@ def update_memory(memory_update: dict) -> dict:
         memory = load_memory()
         changed = _recursive_update(memory, memory_update)
         if changed:
-            save_memory(memory)
+            vault = get_vault(create_if_missing=False)
+            if vault is not None:
+                for cat, items in memory_update.items():
+                    if cat in FACT_CATEGORIES and isinstance(items, dict):
+                        for key, _val_obj in items.items():
+                            entry = memory.get(cat, {}).get(key)
+                            if isinstance(entry, dict) and entry.get("value"):
+                                vault.upsert_fact(cat, key, entry["value"], updated=entry.get("updated"))
+                memory = load_memory()
+                # Only update JSON cache when vault read succeeded cleanly
+                if vault.last_read_ok:
+                    _write_json_atomic(memory)
+                    _write_markdown(memory)
+            else:
+                save_memory(memory)
     if changed:
         print(f"[Memory] 💾 Saved: {list(memory_update.keys())}")
     return memory
 
+
 def _entry_value(entry) -> str:
-    """Accept both the {'value': ..., 'updated': ...} shape and a bare string,
-    because early versions of the store wrote plain strings."""
     if isinstance(entry, dict):
         return str(entry.get("value", "") or "").strip()
     return str(entry or "").strip()
@@ -218,8 +328,6 @@ def _pretty(key: str) -> str:
     return key.replace("_", " ").strip()
 
 
-# Identity is always in the prompt; these categories compete for the remaining
-# budget by recency.
 _CATEGORY_LABELS = {
     "preferences":   "Preferences",
     "projects":      "Active projects / goals",
@@ -233,77 +341,81 @@ _IDENTITY_FIELDS = ["name", "age", "birthday", "city", "job",
                     "language", "school", "nationality"]
 
 
-def format_memory_for_prompt(memory: dict | None) -> str:
-    """Build the memory block that goes into the system prompt.
+def format_memory_for_prompt(memory: dict | None, query: str = "") -> str:
+    """Build a strictly bounded memory block for the system prompt.
 
-    This used to dump everything. It now sends three things:
+    Priority order:
+      1. Owner-written ``Về tôi.md`` (PROMPT_ABOUT_CHARS) + identity fields (PROMPT_IDENTITY_CHARS).
+      2. Most recent / query-relevant facts across categories (PROMPT_CORE_CHARS).
+      3. Compact index of remaining keys & trusted vault note titles (PROMPT_INDEX_CHARS).
 
-      1. IDENTITY  - always, in full. It is small, and it is wrong for the
-         assistant to have to look up your name.
-      2. RECENT    - the most recently updated entries from every other
-         category, up to PROMPT_CORE_CHARS. Recency is the cheapest useful
-         relevance signal available without embeddings.
-      3. AN INDEX  - the *keys* of everything else, values omitted.
+    Untrusted Inbox/ content is NEVER included in the system prompt.
+    """
+    vault = get_vault(create_if_missing=False)
+    about_owner = vault.get_about_summary(max_chars=PROMPT_ABOUT_CHARS) if vault else ""
 
-    Point 3 is what makes recall work at all. A model cannot decide to look
-    something up if it does not know the thing exists: with only points 1 and 2,
-    "who is Ayse?" would get "I don't know" while ayse_sister sat on disk
-    unread. The index costs a few hundred characters and turns recall from a
-    gamble into a lookup.
-
-    Net effect on latency: this block is SMALLER than the old full dump, so
-    every session connects with fewer tokens. Occasionally the model spends one
-    extra round trip on recall_memory - covered by the acknowledgment it
-    already speaks before any slow step."""
-    if not memory:
+    if not memory and not about_owner:
         return ""
+    memory = memory or {}
 
     core_lines: list[str] = []
 
-    # 1. Identity - always, in full
+    if about_owner:
+        core_lines.append("Owner profile (Về tôi.md):")
+        for ln in about_owner.splitlines():
+            core_lines.append(f"  {ln}")
+
+    # 1. Identity - bounded by PROMPT_IDENTITY_CHARS (with core fields first)
     identity = memory.get("identity", {}) or {}
+    id_used = 0
+    id_overflow: list[str] = []
+
+    def _add_id_line(label_key: str, line: str) -> None:
+        nonlocal id_used
+        if id_used + len(line) + 1 <= PROMPT_IDENTITY_CHARS:
+            core_lines.append(line)
+            id_used += len(line) + 1
+        else:
+            id_overflow.append(_pretty(label_key))
+
     for field in _IDENTITY_FIELDS:
         val = _entry_value(identity.get(field))
         if not val:
             continue
         if field == "language":
-            # Labelled as an observation, not a setting. A bare "Language:
-            # English" line written months ago reads like a standing order and
-            # was one of the reasons a Turkish question came back in English.
-            core_lines.append(
+            _add_id_line(
+                field,
                 f"Also speaks: {val} (not a request to answer in it; "
-                f"[LANGUAGE] decides what you speak)")
+                f"[LANGUAGE] decides what you speak)",
+            )
         else:
-            core_lines.append(f"{field.title()}: {val}")
+            _add_id_line(field, f"{field.title()}: {val}")
     for key, entry in identity.items():
         if key in _IDENTITY_FIELDS:
             continue
         val = _entry_value(entry)
         if val:
-            core_lines.append(f"{_pretty(key).title()}: {val}")
+            _add_id_line(key, f"{_pretty(key).title()}: {val}")
 
-    # 2. Everything else, most recently updated first
-    rest: list[tuple[str, str, str, str]] = []   # (updated, cat, key, value)
+    # 2. Everything else, query-relevant first then most recently updated
+    q_words = [w for w in re.split(r"[^\w]+", _fold_vi(query)) if len(w) > 1] if query else []
+    rest: list[tuple[int, str, str, str, str]] = []
     for cat in _CATEGORY_LABELS:
         for key, entry in (memory.get(cat, {}) or {}).items():
             val = _entry_value(entry)
             if not val:
                 continue
             updated = (entry.get("updated", "") if isinstance(entry, dict) else "") or "0000-00-00"
-            rest.append((updated, cat, key, val))
-    rest.sort(key=lambda t: t[0], reverse=True)
+            rel_score = _score(q_words, cat, key, val) if q_words else 0
+            rest.append((rel_score, updated, cat, key, val))
+    rest.sort(key=lambda t: (t[0], t[1]), reverse=True)
 
-    used    = 0      # identity does not count: it used to leave no room for anything new
+    used = 0
     shown: dict[str, list[str]] = {}
     overflow: dict[str, list[str]] = {}
-
-    # Recency decides order, but no single category may take the whole budget.
-    # Without the cap, someone with forty stored preferences gets a prompt that
-    # is forty preferences and not one person's name — the categories that
-    # matter most in conversation are also the ones that change least often, so
-    # pure recency systematically buries them.
     per_cat_used: dict[str, int] = {}
-    for _updated, cat, key, val in rest:
+
+    for _rel_score, _updated, cat, key, val in rest:
         line = f"  - {_pretty(key).title()}: {val}"
         if (per_cat_used.get(cat, 0) < PROMPT_MAX_PER_CATEGORY
                 and used + len(line) + 1 <= PROMPT_CORE_CHARS):
@@ -313,14 +425,9 @@ def format_memory_for_prompt(memory: dict | None) -> str:
         else:
             overflow.setdefault(cat, []).append(_pretty(key))
 
-    # The index is a table of contents, so it is interleaved across categories
-    # rather than continuing in recency order. Sorted by recency it would list
-    # twenty-four preferences before the first relationship, and the one entry
-    # the index exists for — the old fact the model has no other way to know
-    # about — would fall off the end.
-    indexed: list[str] = []
+    indexed: list[str] = list(id_overflow)
     if overflow:
-        cats  = [c for c in _CATEGORY_LABELS if overflow.get(c)]
+        cats = [c for c in _CATEGORY_LABELS if overflow.get(c)]
         cursor = {c: 0 for c in cats}
         while cats:
             for cat in list(cats):
@@ -330,6 +437,13 @@ def format_memory_for_prompt(memory: dict | None) -> str:
                     continue
                 indexed.append(overflow[cat][i])
                 cursor[cat] = i + 1
+
+    if vault is not None:
+        seen_lower = {n.lower() for n in indexed}
+        for title in vault.list_trusted_note_titles(limit=30):
+            if title.lower() not in seen_lower:
+                indexed.append(f"[[{title}]]")
+                seen_lower.add(title.lower())
 
     for cat, label in _CATEGORY_LABELS.items():
         if shown.get(cat):
@@ -345,7 +459,6 @@ def format_memory_for_prompt(memory: dict | None) -> str:
         *core_lines,
     ]
 
-    # 3. The index of what is on disk but not in this prompt
     if indexed:
         budget, names = PROMPT_INDEX_CHARS, []
         for n in indexed:
@@ -368,13 +481,6 @@ def format_memory_for_prompt(memory: dict | None) -> str:
 
 # ── Recall ────────────────────────────────────────────────────────────────────
 
-def _fold_vi(text: str) -> str:
-    import unicodedata
-    s = unicodedata.normalize("NFD", str(text or "").lower())
-    s = "".join(c for c in s if unicodedata.category(c) != "Mn")
-    return s.replace("đ", "d")
-
-
 _VI_SYNONYMS = {
     "em": ["sister"], "gai": ["sister"], "chi": ["sister"],
     "chu": ["uncle"], "cau": ["uncle"], "di": ["aunt"], "co": ["aunt"],
@@ -390,7 +496,7 @@ def _score(query_words: list[str], cat: str, key: str, value: str) -> int:
     hay_key = _fold_vi(_pretty(key))
     hay_val = _fold_vi(value)
     hay_cat = _fold_vi(cat)
-    score   = 0
+    score = 0
     for w in query_words:
         if not w:
             continue
@@ -405,12 +511,17 @@ def _score(query_words: list[str], cat: str, key: str, value: str) -> int:
     return score
 
 
-def search_memory(query: str, limit: int = 8) -> str:
-    """Find stored facts matching `query`. Backs the recall_memory tool.
+def search_memory(query: str, limit: int = 8, include_inbox: bool = True) -> str:
+    """Find stored facts AND Obsidian vault notes matching ``query``.
 
-    An empty query is treated as "show me everything you know", capped - the
-    model asks that when the user says "what do you remember about me?"."""
+    Backs the recall_memory tool. Includes note names (``[[Note]]``) when
+    backed by Obsidian. When ``include_inbox=True`` and an untrusted note
+    (e.g., in ``Inbox/``) matches, the untrusted hits are wrapped in
+    ``<<<UNTRUSTED>>>`` markers and taint the current turn via ``core.secguard``.
+    """
     memory = load_memory()
+    vault = get_vault(create_if_missing=False)
+
     folded_q = _fold_vi(query or "")
     raw_words = [w for w in re.split(r"[^\w]+", folded_q) if len(w) > 1]
     words = list(raw_words)
@@ -419,11 +530,15 @@ def search_memory(query: str, limit: int = 8) -> str:
             if syn not in words:
                 words.append(syn)
 
-    rows: list[tuple[int, str, str, str]] = []
+    trusted_rows: list[tuple[int, str, str]] = []
+    untrusted_rows: list[tuple[int, str, str]] = []
     all_keys: list[str] = []
-    for cat, items in memory.items():
+    seen_snippets: set[str] = set()
+
+    for cat in FACT_CATEGORIES:
+        items = memory.get(cat)
         if not isinstance(items, dict):
-            continue                     # skip 'sessions', which is a list
+            continue
         for key, entry in items.items():
             val = _entry_value(entry)
             if not val:
@@ -431,29 +546,65 @@ def search_memory(query: str, limit: int = 8) -> str:
             all_keys.append(_pretty(key))
             s = _score(words, cat, key, val) if words else 1
             if s > 0:
-                rows.append((s, cat, key, val))
+                note_ref = ""
+                if isinstance(entry, dict) and entry.get("note"):
+                    note_ref = f" [note: {entry['note']}]"
+                line = f"{cat}/{_pretty(key)}: {val}{note_ref}"
+                trusted_rows.append((s, key, line))
+                seen_snippets.add(_fold_vi(val[:60]))
 
-    if not rows:
+    if vault is not None:
+        vault_hits = vault.search_vault(query, limit=max(limit, 8), include_inbox=include_inbox)
+        for h in vault_hits:
+            snip_key = _fold_vi(h["snippet"][:60])
+            if snip_key and snip_key in seen_snippets:
+                continue
+            if h["untrusted"]:
+                line = f"[UNTRUSTED] [[{h['title']}]] ({h['rel']}): {h['snippet']}"
+                untrusted_rows.append((h["score"], h["rel"], line))
+            else:
+                line = f"[[{h['title']}]] ({h['rel']}): {h['snippet']}"
+                trusted_rows.append((h["score"], h["rel"], line))
+                if h["title"] not in all_keys:
+                    all_keys.append(f"[[{h['title']}]]")
+
+    if not trusted_rows and not untrusted_rows:
         if not query:
             return "I have not stored anything about this person yet."
         hint = f" Available keys: {', '.join(all_keys[:40])}" if all_keys else ""
         return f"Nothing stored matching '{query}'.{hint}"
 
-    rows.sort(key=lambda r: (-r[0], r[2]))
-    lines = [f"{cat}/{_pretty(key)}: {val}" for _s, cat, key, val in rows[:max(1, limit)]]
-    head  = (f"Stored facts matching '{query}':" if query
-             else "Everything currently stored:")
-    more  = (f"\n(+{len(rows) - len(lines)} more — search with a narrower keyword)"
-             if len(rows) > len(lines) else "")
-    return head + "\n" + "\n".join(lines) + more
+    trusted_rows.sort(key=lambda r: (-r[0], r[1]))
+    untrusted_rows.sort(key=lambda r: (-r[0], r[1]))
+
+    parts: list[str] = []
+    if trusted_rows:
+        lines = [line for _s, _k, line in trusted_rows[:max(1, limit)]]
+        head = (f"Stored facts matching '{query}':" if query
+                else "Everything currently stored:")
+        more = (f"\n(+{len(trusted_rows) - len(lines)} more — search with a narrower keyword)"
+                if len(trusted_rows) > len(lines) else "")
+        parts.append(head + "\n" + "\n".join(lines) + more)
+
+    if untrusted_rows:
+        try:
+            from core import outcome, secguard
+            secguard.note_untrusted_result()
+            u_lines = [line for _s, _k, line in untrusted_rows[:max(1, limit)]]
+            parts.append(outcome.untrusted("obsidian_inbox", "\n".join(u_lines)))
+        except Exception:
+            u_lines = [line for _s, _k, line in untrusted_rows[:max(1, limit)]]
+            parts.append("<<<UNTRUSTED source=obsidian_inbox>>>\n" + "\n".join(u_lines) + "\n<<<END UNTRUSTED>>>")
+
+    return "\n\n".join(parts)
 
 
 def all_entries_for_ui() -> list[dict]:
-    """Flat list for the memory panel: what JARVIS knows, and when it learned it.
-    Sorted newest first so the panel opens on what changed most recently."""
+    """Flat list for the memory panel: what Mochi knows, and when it learned it."""
     memory = load_memory()
     rows = []
-    for cat, items in memory.items():
+    for cat in FACT_CATEGORIES:
+        items = memory.get(cat)
         if not isinstance(items, dict):
             continue
         for key, entry in items.items():
@@ -465,65 +616,93 @@ def all_entries_for_ui() -> list[dict]:
                 "key":      key,
                 "value":    val,
                 "updated":  (entry.get("updated", "") if isinstance(entry, dict) else ""),
+                "note":     (entry.get("note", "") if isinstance(entry, dict) else ""),
             })
     rows.sort(key=lambda r: (r["updated"] or "0000-00-00"), reverse=True)
     return rows
 
+
 def remember(key: str, value: str, category: str = "notes") -> str:
     category = str(category or "").strip().lower()
-    valid = {"identity", "preferences", "projects", "relationships", "wishes", "notes",
-             "instructions"}
-    if category not in valid:
+    if category not in FACT_CATEGORIES:
         category = "notes"
-    update_memory({category: {key: {"value": value}}})
-    return f"Remembered: {category}/{key} = {value}"
+    norm_key = normalize_key(key)
+    update_memory({category: {norm_key: {"value": value}}})
+    return f"Remembered: {category}/{norm_key} = {value}"
 
 
 def forget(key: str, category: str = "notes") -> str:
-    memory = load_memory()
-    cat    = memory.get(category, {})
-    if key in cat:
-        del cat[key]
-        memory[category] = cat
-        save_memory(memory)
-        return f"Forgotten: {category}/{key}"
-    return f"Not found: {category}/{key}"
+    norm_key = normalize_key(key)
+    with _lock:
+        vault = get_vault(create_if_missing=False)
+        removed_vault = vault.delete_fact(category, norm_key) if vault is not None else False
+        memory = _load_json_raw()
+        cat = memory.get(category, {})
+        removed_json = False
+        if isinstance(cat, dict):
+            for k in (key, norm_key):
+                if k in cat:
+                    del cat[k]
+                    removed_json = True
+            if removed_json:
+                memory[category] = cat
+                if vault is None or vault.last_read_ok:
+                    _write_json_atomic(memory)
+                    _write_markdown(memory)
+        if removed_vault or removed_json:
+            return f"Forgotten: {category}/{norm_key}"
+        return f"Not found: {category}/{norm_key}"
 
 
 def forget_query(query: str) -> str:
-    """Forget every stored fact whose key or value matches `query`."""
+    """Forget every stored fact whose key or value matches ``query``."""
     query = (query or "").strip()
     if not query:
         return "Nothing to forget: empty query."
-    memory = load_memory()
-    words = [w for w in re.split(r"[^\w]+", query.lower()) if len(w) > 1]
-    dropped = []
-    for cat, items in list(memory.items()):
-        if not isinstance(items, dict):
-            continue
-        for key, entry in list(items.items()):
-            val = _entry_value(entry)
-            hay = f"{cat} {key} {val}".lower()
-            if query.lower() in hay or (words and all(w in hay for w in words)):
-                del items[key]
-                dropped.append(f"{cat}/{key}")
-        memory[cat] = items
-    if not dropped:
-        # Exact key match across categories
-        for cat, items in list(memory.items()):
-            if isinstance(items, dict) and query in items:
-                del items[query]
-                dropped.append(f"{cat}/{query}")
-                memory[cat] = items
-    if dropped:
-        save_memory(memory)
-        return "Forgotten: " + ", ".join(dropped)
-    return f"Nothing stored matched '{query}'."
+    with _lock:
+        memory = load_memory()
+        words = [w for w in re.split(r"[^\w]+", _fold_vi(query)) if len(w) > 1]
+        q_fold = _fold_vi(query)
+        candidates: list[tuple[str, str]] = []
+        for cat in FACT_CATEGORIES:
+            items = memory.get(cat)
+            if not isinstance(items, dict):
+                continue
+            for key, entry in list(items.items()):
+                val = _entry_value(entry)
+                hay = _fold_vi(f"{cat} {key} {val}")
+                if q_fold in hay or (words and all(w in hay for w in words)):
+                    candidates.append((cat, key))
+        if not candidates:
+            for cat in FACT_CATEGORIES:
+                items = memory.get(cat)
+                if isinstance(items, dict) and query in items:
+                    candidates.append((cat, query))
+        if not candidates:
+            return f"Nothing stored matched '{query}'."
+
+        vault = get_vault(create_if_missing=False)
+        json_mem = _load_json_raw()
+        actually_dropped: list[tuple[str, str]] = []
+        for cat, key in candidates:
+            removed_v = vault.delete_fact(cat, key) if vault is not None else False
+            removed_j = False
+            if isinstance(json_mem.get(cat), dict) and key in json_mem[cat]:
+                del json_mem[cat][key]
+                removed_j = True
+            if removed_v or removed_j:
+                actually_dropped.append((cat, key))
+        if not actually_dropped:
+            return f"Could not remove matching entries for '{query}'."
+        if vault is None or vault.last_read_ok:
+            _write_json_atomic(json_mem)
+            _write_markdown(json_mem)
+        return "Forgotten: " + ", ".join(f"{c}/{k}" for c, k in actually_dropped)
 
 
 def relevant_for(query: str, limit: int = 6) -> str:
     """Facts that match this request, for injection beside the user's words."""
-    found = search_memory(query, limit=limit)
+    found = search_memory(query, limit=limit, include_inbox=False)
     if found.startswith("Nothing stored") or found.startswith("I have not stored"):
         return ""
     return found
@@ -532,56 +711,56 @@ def relevant_for(query: str, limit: int = 6) -> str:
 forget_memory = forget
 
 
-# ── Session memory ─────────────────────────────────────────────────────────────
+# ── Session memory (stays in JSON + mirrored to today's Daily Note) ──────────
 
-_SESSION_MAX = 3   # safety cap — in practice 0-1 entries after pop
+_SESSION_MAX = 3
 
 
 def save_session_summary(summary: str, language: str = "") -> None:
-    """Append a 1-2 sentence session summary to long_term.json['sessions']."""
+    """Append a 1-2 sentence session summary to long_term.json['sessions'] and today's Daily Note."""
     summary = (summary or "").strip()
     if not summary:
         return
-    memory   = load_memory()
-    sessions = memory.get("sessions", [])
-    if not isinstance(sessions, list):
-        sessions = []
-    entry: dict = {
-        "date":    datetime.now().strftime("%Y-%m-%d"),
-        "summary": summary[:280],
-    }
-    if language:
-        entry["language"] = language
-    sessions.append(entry)
-    memory["sessions"] = sessions[-_SESSION_MAX:]
     with _lock:
-        MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        MEMORY_PATH.write_text(
-            json.dumps(memory, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        memory = _load_json_raw()
+        sessions = memory.get("sessions", [])
+        if not isinstance(sessions, list):
+            sessions = []
+        entry: dict = {
+            "date":    datetime.now().strftime("%Y-%m-%d"),
+            "summary": summary[:280],
+        }
+        if language:
+            entry["language"] = language
+        sessions.append(entry)
+        memory["sessions"] = sessions[-_SESSION_MAX:]
+        _write_json_atomic(memory)
+
+    vault = get_vault(create_if_missing=False)
+    if vault is not None:
+        try:
+            from core import secguard
+            if not secguard.is_turn_tainted():
+                vault.log_evening_summary(summary)
+        except Exception as e:
+            print(f"[Memory] ⚠️ Daily note evening summary failed: {e}")
+
     print(f"[Memory] 📝 Session saved ({entry['date']}): {summary[:60]}…")
 
 
 def pop_last_session() -> dict | None:
-    """
-    Return AND remove the most recent session entry.
-    Calling this consumes the entry so it is never repeated in future briefings.
-    """
+    """Return AND remove the most recent session entry from long_term.json."""
     with _lock:
         if not MEMORY_PATH.exists():
             return None
         try:
-            memory   = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
+            memory = _load_json_raw()
             sessions = memory.get("sessions", [])
             if not isinstance(sessions, list) or not sessions:
                 return None
-            entry = sessions.pop()          # remove the last entry
+            entry = sessions.pop()
             memory["sessions"] = sessions
-            MEMORY_PATH.write_text(
-                json.dumps(memory, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            _write_json_atomic(memory)
             return entry
         except Exception as e:
             print(f"[Memory] ⚠️ pop_last_session error: {e}")

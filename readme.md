@@ -69,6 +69,26 @@ If `gwscli` (Google's Workspace CLI) is installed, Mochi uses it. Otherwise it u
 - Antigravity: install the `agy` CLI and sign in once interactively. Mochi runs `agy -p --mode accept-edits`.
 - Mochi can also edit a repo itself with `code_agent`. Git push, deletes and installs wait for your yes.
 
+### Obsidian Brain (long-term memory)
+
+Mochi uses a local Obsidian vault as the source of truth for long-term memory while keeping `memory/long_term.json` as a local backup/cache (sessions, monitors, and routines stay in JSON).
+
+- **Default vault path**: `~/Mochi Brain` (kept outside the repo and outside `~/Documents` to avoid macOS permission prompts). Change it anytime in `config/api_keys.json`:
+  ```json
+  {
+    "obsidian_vault_path": "~/Mochi Brain"
+  }
+  ```
+- **Structure**:
+  - `Về tôi.md` — your editable profile (prioritized in every prompt)
+  - `Người/` — one note per person, linked to Contacts/iMessage Hub by `contact_name`/`aliases` (**phone numbers are never stored in the vault**)
+  - `Dự án/` — per-repo notes synced with GitHub PRs/issues/CI + `Internship Tracker.md`
+  - `Học/` — study notes parsed into flashcards/quizzes
+  - `Nhật ký/` — daily notes (`YYYY-MM-DD.md` via `Templates/Ngày.md`) with morning briefings and evening summaries
+  - `Inbox/` — quick drops/pasted snippets (**always treated as untrusted data** under Mochi's taint rules; Mochi summarizes and files items with source attribution)
+  - `Mochi/` — rules, wishes, quick notes
+- **Safe editing**: Mochi writes atomically, reloads automatically when you edit a note in Obsidian, and only updates inside `<!-- mochi:start --> ... <!-- mochi:end -->` blocks so your own writing is never overwritten.
+
 ### Style profile
 
 Say "import my Twitter archive" and give a local path, or call `style_profile` with `action=import`. Exports stay on this computer in `memory/style_profile.json`. Nothing is uploaded.
@@ -108,6 +128,9 @@ To run from source: `python setup.py`, then `python main.py`.
 Tests:
 
 ```bash
+python3 tools/test_obsidian_brain.py
+python3 tools/test_memory_and_dashboard.py
+python3 tools/test_security.py
 python3 tools/test_assistant.py
 python3 tools/test_voice_team.py
 python3 tools/test_stop_word.py

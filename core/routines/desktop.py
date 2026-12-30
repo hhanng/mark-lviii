@@ -59,7 +59,7 @@ def seed_defaults(engine, brief_enabled: bool) -> None:
 
 
 def ensure_digest_routines(engine) -> None:
-    """Morning 'what matters today' briefing, plus an optional mid-day check."""
+    """Morning 'what matters today' briefing, mid-day check, evening summary, and morning GitHub sync."""
     if engine.find_builtin("digest") is None:
         engine.add(name="Morning digest", kind="builtin", builtin="digest",
                    trigger={"type": "time", "rule": {"type": "weekly", "time": "08:00",
@@ -70,6 +70,16 @@ def ensure_digest_routines(engine) -> None:
                    trigger={"type": "time", "rule": {"type": "weekly", "time": "13:00",
                                                      "days": [1, 2, 3, 4, 5]}},
                    system=True, enabled=False, quiet=True)
+    if engine.find_builtin("evening_summary") is None:
+        engine.add(name="Evening summary", kind="builtin", builtin="evening_summary",
+                   trigger={"type": "time", "rule": {"type": "weekly", "time": "21:00",
+                                                     "days": [1, 2, 3, 4, 5, 6, 7]}},
+                   system=True, enabled=True, quiet=True)
+    if engine.find_builtin("github_sync") is None:
+        engine.add(name="Morning GitHub sync", kind="builtin", builtin="github_sync",
+                   trigger={"type": "time", "rule": {"type": "weekly", "time": "08:05",
+                                                     "days": [1, 2, 3, 4, 5, 6, 7]}},
+                   system=True, enabled=True, quiet=True)
 
 
 def attach(host, log=print):

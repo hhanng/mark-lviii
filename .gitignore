@@ -82,3 +82,8 @@ memory/routines.json
 memory/ai_jobs/
 cloud_state/
 config/people.json
+
+# Obsidian vault safeguard (vault lives outside the repo at ~/Mochi Brain)
+Mochi Brain/
+.obsidian/
+*.obsidian-vault/

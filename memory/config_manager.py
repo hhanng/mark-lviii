@@ -742,3 +742,24 @@ def get_ui_look() -> dict:
 
 def save_ui_look(look: dict) -> None:
     _save_flag("ui_look", {k: look[k] for k in UI_LOOK_DEFAULTS if k in look})
+
+
+# ── Obsidian Brain vault path ────────────────────────────────────────────────
+# Stored as a configurable path (default ~/Mochi Brain) so the owner can move
+# the vault later (e.g. into iCloud Drive) without changing code.
+DEFAULT_OBSIDIAN_VAULT_PATH = "~/Mochi Brain"
+
+
+def get_obsidian_vault_path() -> Path:
+    """Return the configured Obsidian vault directory (expanded)."""
+    raw = str(load_api_keys().get("obsidian_vault_path", "") or "").strip()
+    if not raw:
+        raw = DEFAULT_OBSIDIAN_VAULT_PATH
+    return Path(raw).expanduser()
+
+
+def save_obsidian_vault_path(vault_path: str) -> None:
+    """Persist the Obsidian vault directory path."""
+    cleaned = str(vault_path or "").strip() or DEFAULT_OBSIDIAN_VAULT_PATH
+    _patch_config(obsidian_vault_path=cleaned)
+

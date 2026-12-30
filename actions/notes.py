@@ -8,11 +8,28 @@ from pathlib import Path
 
 from core import outcome
 
-_PATH = Path(__file__).resolve().parent.parent / "memory" / "notes.json"
+_DEFAULT_PATH = Path(__file__).resolve().parent.parent / "memory" / "notes.json"
+_PATH = _DEFAULT_PATH
 _lock = threading.Lock()
 
 
+def _vault_if_active():
+    if _PATH != _DEFAULT_PATH:
+        return None
+    try:
+        from memory.memory_manager import get_vault
+        return get_vault(create_if_missing=False)
+    except Exception:
+        return None
+
+
 def _load() -> list[dict]:
+    vault = _vault_if_active()
+    if vault is not None:
+        try:
+            return vault.load_quick_notes()
+        except OSError as exc:
+            raise RuntimeError(f"quick notes unreadable: {exc}") from exc
     if not _PATH.exists():
         return []
     try:
@@ -23,6 +40,10 @@ def _load() -> list[dict]:
 
 
 def _save(rows: list[dict]) -> None:
+    vault = _vault_if_active()
+    if vault is not None:
+        vault.save_quick_notes(rows)
+        return
     _PATH.parent.mkdir(parents=True, exist_ok=True)
     _PATH.write_text(json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -34,7 +55,10 @@ def notes(parameters: dict, player=None) -> str:
     query = str(p.get("query") or text).strip()
     note_id = str(p.get("id") or "").strip()
     with _lock:
-        rows = _load()
+        try:
+            rows = _load()
+        except Exception as exc:
+            return outcome.failed("notes", f"notes could not be read: {exc}")
         if action == "add":
             if not text:
                 return outcome.failed("notes", "add needs the note text")

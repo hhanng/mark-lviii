@@ -1048,6 +1048,10 @@ class JarvisLive:
             coro = self._routine_news_watch()
         elif name in ("digest", "digest_midday"):
             coro = self._routine_digest(name)
+        elif name == "evening_summary":
+            coro = self._routine_evening_summary()
+        elif name == "github_sync":
+            coro = self._routine_github_sync()
         else:
             raise ValueError(f"unknown built-in routine '{name}'")
         asyncio.run_coroutine_threadsafe(coro, loop)
@@ -1090,6 +1094,33 @@ class JarvisLive:
             )
         except Exception as e:
             print(f"[Briefing] digest failed: {e}")
+
+    async def _routine_evening_summary(self) -> None:
+        """Daily evening summary (~21:00): log today's session/activity into Obsidian Daily Note."""
+        try:
+            if len(self._session_log) >= 3:
+                await self._save_session_summary()
+                return
+            from core.activity import format_recent
+            from memory.memory_manager import get_vault
+            recent = await asyncio.to_thread(format_recent, 8)
+            vault = await asyncio.to_thread(get_vault, False)
+            from core import secguard
+            if (vault is not None and recent and "No recent activity" not in recent
+                    and not secguard.is_turn_tainted()):
+                await asyncio.to_thread(vault.log_evening_summary, recent[:500])
+                print("[Obsidian] Evening summary logged to daily note.")
+        except Exception as e:
+            print(f"[Obsidian] Evening summary routine failed: {e}")
+
+    async def _routine_github_sync(self) -> None:
+        """Scheduled morning GitHub sync: update Dự án/<repo>.md untrusted block."""
+        try:
+            from actions.obsidian_brain import obsidian_brain
+            res = await asyncio.to_thread(obsidian_brain, {"action": "sync_github"})
+            print(f"[Obsidian] Morning GitHub sync: {str(res)[:120]}")
+        except Exception as e:
+            print(f"[Obsidian] Morning GitHub sync failed: {e}")
 
     async def _routine_news_watch(self) -> None:
         """New headlines on the watched topics, said aloud — one routine run."""

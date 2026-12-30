@@ -213,6 +213,26 @@ def _entry(section: str, spoken: str) -> dict | None:
         folded_aliases = [" ".join(fold(w).replace("đ", "d") or w for w in a.split()) for a in aliases]
         if folded_want in folded_aliases:
             return e
+    # Fallback: resolve person aliases / contact_name from Obsidian Người/ notes.
+    # Phone numbers are NEVER stored in the vault (handles is always empty), so
+    # actual handles still come from Apple Contacts / iMessage Hub with 100% certainty.
+    # If multiple people share the same alias, return None so Mochi asks to clarify.
+    if section == "people":
+        try:
+            from memory.memory_manager import get_vault
+            vault = get_vault(create_if_missing=False)
+            if vault is not None:
+                hints = vault.find_person_contact_hints(spoken)
+                if len(hints) == 1 and hints[0].get("contact_name"):
+                    hint = hints[0]
+                    return {
+                        "name": hint["contact_name"],
+                        "search": hint["contact_name"],
+                        "aliases": hint.get("aliases") or [],
+                        "handles": [],
+                    }
+        except Exception:
+            pass
     return None
 
 
