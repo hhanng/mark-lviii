@@ -462,9 +462,11 @@ def _candidates(contact: str) -> list[dict]:
         found = _find(contact)
     except Exception:
         found = []
+    contacts_error = None
     try:
         book = _contacts(contact)
-    except Exception:
+    except Exception as exc:
+        contacts_error = exc
         book = []
     seen = {_tail(p["handle"]) for p in found}
     for person in book:
@@ -478,7 +480,12 @@ def _candidates(contact: str) -> list[dict]:
                     existing["name"] = person["name"]
     want = _fold_name(contact)
     exact = [p for p in found if _fold_name(p.get("name") or "") == want]
-    return exact or found
+    chosen = exact or found
+    # A chat match is enough. If nothing matched and Contacts could not be read,
+    # say so instead of pretending the person does not exist.
+    if not chosen and contacts_error is not None:
+        raise contacts_error
+    return chosen
 
 
 def _resolve_for_send(contact: str, uncertain: bool = False):
