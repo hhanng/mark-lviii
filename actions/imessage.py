@@ -28,12 +28,87 @@ def _rpc(action: str, params: dict, timeout: float = 30.0) -> dict:
     return call(action, params, timeout=timeout)
 
 
-def _approve(draft_id: int) -> dict:
-    """Ask the Hub to send a draft the user already approved in Mochi.
+def _approve_via_daemon(draft_id: int) -> dict | None:
+    """Approve through the running Hub daemon. None if the daemon is not up.
 
-    Uses draft_request_send, the Hub's own send gate. The Hub may still show
-    its macOS dialog or Web Inbox when the session is tainted.
+    Same path the Hub CLI uses, without a cold Python start. Called only after
+    the owner has already said yes in Mochi.
     """
+    import re
+    import urllib.error
+    import urllib.request
+    from core.imessage_hub import base_url
+
+    root = base_url()
+    if not root.startswith("http://127.0.0.1") and not root.startswith("http://localhost"):
+        return None
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(root + "/", timeout=2) as page:
+            html = page.read().decode("utf-8", "replace")
+    except Exception:
+        return None
+    found = re.search(r'name="csrf-token" content="([^"]+)"', html)
+    if not found:
+        return None
+    req = urllib.request.Request(
+        f"{root}/ui/api/drafts/{int(draft_id)}/approve?via=cli",
+        data=b"",
+        method="POST",
+        headers={"X-CSRF-Token": found.group(1)},
+    )
+    try:
+        with opener.open(req, timeout=75) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        return {"sent": False, "message": detail or str(exc)}
+    except Exception:
+        return None
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        data = {"message": raw[:300]}
+    return data if isinstance(data, dict) else {"result": data}
+
+
+def _approve(draft_id: int) -> dict:
+    """Send a draft the owner already approved in Mochi.
+
+    Prefer a Hub fast-path tool discovered at runtime, then the daemon's own
+    approve endpoint. Fall back to draft_request_send. Never spawn the CLI.
+    """
+    names = _hub_tools()
+    for tool in ("approve_draft", "draft_approve", "owner_approve",
+                 "approve_and_send", "draft_approve_send", "approve_send"):
+        if tool in names:
+            params = {"draft_id": int(draft_id)}
+            try:
+                from core.imessage_hub import owner_command_token
+                token = owner_command_token()
+                if token:
+                    params["owner_token"] = token
+            except Exception:
+                pass
+            res = _rpc(tool, params, timeout=90)
+            if isinstance(res, dict):
+                sent = bool(res.get("sent") or res.get("ok") is True
+                            or str(res.get("status") or "").lower() in ("sent", "approved", "delivered"))
+                if sent:
+                    return {"sent": True, **res}
+            break
+    daemon = _approve_via_daemon(int(draft_id))
+    if isinstance(daemon, dict):
+        sent = bool(daemon.get("sent") or daemon.get("ok") is True
+                    or str(daemon.get("status") or "").lower() in ("sent", "approved", "approved_sent", "delivered"))
+        if sent:
+            return {"sent": True, **daemon}
+        if daemon.get("message") or daemon.get("error"):
+            # Daemon answered. Do not also queue a second approval request.
+            if daemon.get("sent") is False and str(daemon.get("status") or "") == "pending":
+                pass
+            else:
+                return {"sent": False, "message": str(daemon.get("message") or daemon.get("error"))[:300]}
     res = _rpc("draft_request_send", {"draft_id": int(draft_id)}, timeout=90)
     if not isinstance(res, dict):
         return {"sent": False, "message": str(res)[:300]}

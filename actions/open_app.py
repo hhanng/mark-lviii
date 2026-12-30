@@ -336,6 +336,13 @@ def open_app(parameters=None, response=None, player=None,
     spoken = ((parameters or {}).get("app_name") or "").strip()
     if not spoken:
         return outcome.failed("open_app", "no application name was given")
+    if "://" in spoken or spoken.lower().startswith("www."):
+        from core.secguard import confirm_outbound, url_risk
+        if not (parameters or {}).get("_confirmed") and url_risk(spoken):
+            snapshot = dict(parameters or {})
+            return confirm_outbound(
+                "open_app", spoken,
+                lambda: open_app({**snapshot, "_confirmed": True}, response, player, session_memory))
 
     if _SYSTEM not in _LAUNCHERS:
         return outcome.failed(

@@ -23,12 +23,19 @@ from PyQt6.QtGui import QColor, QFont, QPainterPath, QPolygonF
 
 from gui.theme import C
 
-DISPLAY_FAMILIES = ["Bahnschrift", "Segoe UI", "SF Pro Display", "Helvetica Neue",
-                    "Noto Sans", "DejaVu Sans"]
+def _display_families() -> list[str]:
+    import platform
+    if platform.system() == "Darwin":
+        return ["SF Pro Display", "Helvetica Neue", "Helvetica", "Arial"]
+    if platform.system() == "Windows":
+        return ["Bahnschrift", "Segoe UI", "Arial"]
+    return ["Noto Sans", "DejaVu Sans", "Helvetica Neue"]
+
+
+DISPLAY_FAMILIES = _display_families()
 MONO_FAMILIES = ["Cascadia Mono", "Consolas", "SF Mono", "Menlo", "DejaVu Sans Mono",
                  "Courier New"]
-DISPLAY_CSS = ("'Bahnschrift', 'Segoe UI', 'SF Pro Display', 'Helvetica Neue', "
-               "'Noto Sans', 'DejaVu Sans', sans-serif")
+DISPLAY_CSS = ", ".join(f"'{name}'" for name in DISPLAY_FAMILIES) + ", sans-serif"
 MONO_CSS = "'Cascadia Mono', 'Consolas', 'SF Mono', 'Menlo', 'DejaVu Sans Mono', monospace"
 
 

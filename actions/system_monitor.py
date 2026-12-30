@@ -70,8 +70,11 @@ def _nvml_gpu() -> float:
 
 
 def _get_gpu_usage() -> float:
-    # pynvml — subprocess-free, works everywhere if installed
+    # pynvml — subprocess-free, works everywhere if installed.
+    # macOS has no NVIDIA driver path worth probing, and the import is wasted RAM.
     try:
+        if _OS == "Darwin":
+            raise ImportError("pynvml skipped on macOS")
         import pynvml  # type: ignore
         pynvml.nvmlInit()
         h = pynvml.nvmlDeviceGetHandleByIndex(0)

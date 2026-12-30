@@ -96,9 +96,12 @@ def _normalize_url(url: str) -> str:
     # that looks like a page. Stripping it costs nothing and is true of every
     # site in every language.
     url = url.rstrip(".,;:!?'\"")
-    if not url:
+    if not url or url.casefold() in ("about:blank", "about:blank/"):
         return "about:blank"
     if "://" in url:
+        scheme = url.split("://", 1)[0].casefold()
+        if scheme not in ("http", "https"):
+            return url
         return url
     # No dot at all → assume .com  (e.g. "instagram" → "instagram.com")
     if "." not in url:
@@ -1231,6 +1234,16 @@ def browser_control(
     # opens here. The only exception: if an automation flow is already running,
     # navigation continues in that window (so multi-step tasks aren't split).
     if action in ("go_to", "search", "new_tab"):
+        target = params.get("query", "") if action == "search" else params.get("url", "")
+        from core.secguard import confirm_outbound, url_risk, query_risk
+        risk = "" if params.get("_confirmed") else (
+            query_risk(str(target)) if action == "search"
+            else url_risk(_normalize_url(str(target)) if str(target).strip() else ""))
+        if risk:
+            snapshot = dict(params)
+            return confirm_outbound(
+                "browser_control", str(target),
+                lambda: browser_control({**snapshot, "_confirmed": True}, response, player, session_memory))
         if _registry.has(browser):
             sess = _registry.get(browser)
             try:
