@@ -1266,6 +1266,11 @@ class JarvisLive:
                 getattr(self._dashboard, "_bind_error", "") or "")
 
     def _on_text_command(self, text: str):
+        try:
+            from core import owner_turn
+            owner_turn.note(text)
+        except Exception:
+            pass
         if not self._loop or not self.session:
             return
         # Respect wake-word sleep: a typed command must not be answered while
@@ -2086,6 +2091,11 @@ class JarvisLive:
                                     confirm_gate.new_utterance()
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
+                                try:
+                                    from core import owner_turn
+                                    owner_turn.note(" ".join(in_buf))
+                                except Exception:
+                                    pass
                                 asyncio.get_running_loop().call_later(
                                     _ANSWER_SETTLE, _early_answer, in_buf, len(in_buf))
 
@@ -3105,7 +3115,8 @@ class JarvisLive:
                 self.session = None
                 # Only save if there was a real conversation (≥3 turns)
                 # and this was not a resumable idle drop.
-                if len(self._session_log) >= 3 and not self._resume_handle:
+                idle_resume = bool(self._resume_handle) and getattr(self, "_conn_backoff", 3) == 0
+                if len(self._session_log) >= 3 and not idle_resume:
                     self._keep_task(asyncio.create_task(self._save_session_summary()))
 
             self.set_speaking(False)

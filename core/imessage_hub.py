@@ -79,6 +79,26 @@ def _token() -> str:
     return ""
 
 
+def owner_command_token() -> str:
+    """Local token required by Hub send_now. Never log or return this to the model."""
+    cfg = _cfg()
+    path = str(cfg.get("imessage_hub_owner_token_file")
+               or os.environ.get("IMESSAGE_HUB_OWNER_TOKEN_FILE")
+               or "").strip()
+    candidates = []
+    if path:
+        candidates.append(Path(path).expanduser())
+    candidates.append(Path.home() / ".imessage-hub" / "owner_command_token")
+    for p in candidates:
+        try:
+            text = p.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        except OSError:
+            continue
+    return ""
+
+
 def _stdio_command() -> list[str]:
     raw = _cfg().get("imessage_hub_stdio") or os.environ.get("IMESSAGE_HUB_STDIO") or ""
     if isinstance(raw, list):

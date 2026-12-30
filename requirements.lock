@@ -1,0 +1,44 @@
+# Direct dependency versions resolved in the audit environment.
+PyQt6==6.12.2
+sounddevice==0.5.6
+numpy==2.6.0
+google-genai==2.34.0
+httpx==0.29.0
+requests==2.34.2
+beautifulsoup4==4.15.0
+playwright==1.66.1
+yt-dlp==2026.12.12
+PyAutoGUI==0.9.54
+pyperclip==1.11.0
+pillow==12.3.0
+opencv-python==4.14.0.94
+mss==10.2.0
+psutil==7.2.2
+Send2Trash==2.2.0
+python-pptx==1.0.2
+fastapi==0.170.4
+# uvicorn[standard] not installed in the audit environment
+cryptography==49.0.0
+python-multipart==0.0.37
+# qrcode[pil] not installed in the audit environment
+google-api-python-client==2.204.1
+google-auth-oauthlib==1.6.0
+tinytuya==1.22.1
+paho-mqtt==2.2.0
+openpyxl==3.1.5
+youtube-transcript-api==1.2.6
+PyGetWindow==0.0.9
+# comtypes not installed in the audit environment
+# pycaw not installed in the audit environment
+# win10toast not installed in the audit environment
+# pywin32 not installed in the audit environment
+# wmi not installed in the audit environment
+# pywinauto not installed in the audit environment
+ddgs==9.16.3
+pdfplumber==0.11.10
+PyPDF2==3.0.1
+python-docx==1.2.0
+pynvml==13.0.1
+sgp4==2.27
+babel==2.19.0
+av==19.1.0

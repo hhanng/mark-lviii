@@ -321,6 +321,9 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
     for path in files:
         if path.name.startswith("_"):
             continue
+        if path.is_symlink() or path.resolve().parent != plugins_dir.resolve():
+            logger(f"Plugin rejected: {path.name} — not a plain file inside plugins/")
+            continue
         try:
             module_name = f"plugins.{path.stem}"
             spec = importlib.util.spec_from_file_location(module_name, path)

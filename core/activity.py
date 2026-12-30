@@ -12,8 +12,13 @@ _MAX = 400
 
 
 def record(kind: str, detail: str, **extra) -> None:
+    detail = str(detail)[:500]
+    for needle in ("token", "api_key", "password", "secret", "Bearer "):
+        if needle.lower() in detail.lower():
+            detail = "[redacted]"
+            break
     row = {"at": datetime.now().isoformat(timespec="seconds"), "kind": kind,
-           "detail": str(detail)[:500], **{k: v for k, v in extra.items() if v is not None}}
+           "detail": detail, **{k: v for k, v in extra.items() if v is not None}}
     with _lock:
         _PATH.parent.mkdir(parents=True, exist_ok=True)
         with _PATH.open("a", encoding="utf-8") as f:

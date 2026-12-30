@@ -238,6 +238,9 @@ def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
     for path in files:
         if path.name.startswith("_"):
             continue
+        if path.is_symlink() or path.resolve().parent != actions_dir.resolve():
+            logger(f"Action rejected: {path.name} — not a plain file inside actions/")
+            continue
         try:
             module_name = f"actions.{path.stem}"
             # Reuse the already-imported module when present so handlers are the
