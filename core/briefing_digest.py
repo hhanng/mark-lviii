@@ -239,6 +239,29 @@ def collect_calendar() -> list[dict]:
     return rows
 
 
+def collect_apple_reminders() -> list[dict]:
+    """Incomplete Apple Reminders due today. Missing permission is reported once by the caller."""
+    from core.apple_reminders import list_incomplete
+    today = _now().date().isoformat()
+    rows = []
+    for item in list_incomplete(due=today):
+        title = str(item.get("title") or "(reminder)")
+        due = str(item.get("due") or "")[:10]
+        detail = title + (f" due {due}" if due else " due today")
+        rows.append({
+            "id": item_id("reminders", item.get("id") or title),
+            "source": "reminders",
+            "key": item.get("id") or title,
+            "title": title,
+            "detail": detail,
+            "link": "",
+            "score": 3.2,
+            "fingerprint": detail,
+            "next": "remind",
+        })
+    return rows
+
+
 def collect_tasks() -> list[dict]:
     from core.google_workspace import list_tasks
     rows = []
@@ -333,6 +356,7 @@ def collect_all(collectors: dict | None = None) -> list[dict]:
         "mail": collect_mail,
         "calendar": collect_calendar,
         "tasks": collect_tasks,
+        "reminders": collect_apple_reminders,
         "imessage": collect_messages,
         "github": collect_github,
     }
