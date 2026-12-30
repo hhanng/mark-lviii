@@ -36,12 +36,36 @@ def work_shifts(parameters: dict, player=None) -> str:
                     "Provide either phrase (e.g. 'I work Saturday 10 to 6') or date + start + end.",
                 )
 
-            saved, _ = mod.upsert_shift(shift, replace_existing=True, preserve_existing=(action == "add"))
+            explicit_remind = "remind_evening_before" in p
+            want_remind = bool(p.get("remind_evening_before", False))
+            rem_report: dict = {}
+            saved, _ = mod.upsert_shift(
+                shift,
+                replace_existing=True,
+                preserve_existing=(action == "add"),
+                reschedule_reminder=not explicit_remind,
+                player=player,
+                reminder_report=rem_report,
+            )
             rem_msg = ""
-            if bool(p.get("remind_evening_before", False)):
+            if rem_report.get("failed"):
+                rem_msg = " Failed to cancel the previous evening-before reminder, so no new reminder was set."
+            elif want_remind:
                 rem_time = str(p.get("reminder_time") or "20:00").strip()
                 rem_res = mod.schedule_evening_before_reminder(saved, reminder_time=rem_time, player=player)
-                rem_msg = f" {rem_res}"
+                prefix = " Cancelled the previous evening-before reminder." if rem_report.get("cancelled") else ""
+                rem_msg = f"{prefix} {rem_res}"
+            elif rem_report.get("rescheduled"):
+                resched = str(rem_report["rescheduled"])
+                if "already passed" in resched.lower():
+                    rem_msg = f" Cancelled the previous evening-before reminder. {resched}"
+                else:
+                    rem_msg = (
+                        f" Cancelled the previous evening-before reminder and rescheduled it "
+                        f"for {rem_report.get('reminder_time', '20:00')}: {resched}"
+                    )
+            elif rem_report.get("cancelled"):
+                rem_msg = " Cancelled the previous evening-before reminder."
 
             verb = "Updated" if action in ("edit", "update") else "Saved"
             return (
@@ -59,8 +83,15 @@ def work_shifts(parameters: dict, player=None) -> str:
             if not date_arg:
                 return outcome.failed("work_shifts", "Specify which shift date to remove.")
             d_iso = mod.parse_shift_date(date_arg)
-            if mod.remove_shift(d_iso):
-                return f"Removed your {mod.WORKPLACE} shift on {d_iso}."
+            rem_report: dict = {}
+            if mod.remove_shift(d_iso, reminder_report=rem_report):
+                if rem_report.get("failed"):
+                    rem_note = " Failed to cancel its evening-before reminder."
+                elif rem_report.get("cancelled"):
+                    rem_note = " Cancelled its evening-before reminder."
+                else:
+                    rem_note = ""
+                return f"Removed your {mod.WORKPLACE} shift on {d_iso}.{rem_note}"
             return f"No {mod.WORKPLACE} shift found on {d_iso}."
 
         if action == "next":
