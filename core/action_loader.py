@@ -159,7 +159,13 @@ class ActionRegistry:
         if rec is None or not rec.valid:
             return f"Action '{name}' is not available."
         try:
-            return _call_handler(rec.handler, parameters, ctx or {}) or "Done."
+            result = _call_handler(rec.handler, parameters, ctx or {}) or "Done."
+            try:
+                from core.activity import record
+                record(name, str(result)[:240])
+            except Exception:
+                pass
+            return result
         except Exception as e:
             self._logger(f"Action '{name}' crashed during run(): {e}")
             traceback.print_exc()

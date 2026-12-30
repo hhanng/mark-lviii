@@ -55,6 +55,21 @@ def seed_defaults(engine, brief_enabled: bool) -> None:
                                                      "start": "00:00", "end": "23:59"}},
                    system=True, quiet=True)
     engine.mark_seeded()
+    ensure_digest_routines(engine)
+
+
+def ensure_digest_routines(engine) -> None:
+    """Morning 'what matters today' briefing, plus an optional mid-day check."""
+    if engine.find_builtin("digest") is None:
+        engine.add(name="Morning digest", kind="builtin", builtin="digest",
+                   trigger={"type": "time", "rule": {"type": "weekly", "time": "08:00",
+                                                     "days": [1, 2, 3, 4, 5, 6, 7]}},
+                   system=True, enabled=True)
+    if engine.find_builtin("digest_midday") is None:
+        engine.add(name="Mid-day digest", kind="builtin", builtin="digest_midday",
+                   trigger={"type": "time", "rule": {"type": "weekly", "time": "13:00",
+                                                     "days": [1, 2, 3, 4, 5]}},
+                   system=True, enabled=False, quiet=True)
 
 
 def attach(host, log=print):
@@ -70,6 +85,7 @@ def attach(host, log=print):
             except Exception:
                 brief = True
             seed_defaults(eng, brief)
+            ensure_digest_routines(eng)
             eng.start()
             _engine = eng
         else:

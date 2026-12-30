@@ -120,6 +120,8 @@ def background_tasks(parameters: dict, player=None) -> str:
 
 TOOL = {
     "name": "background_tasks",
+    "behavior": "NON_BLOCKING",
+    "scheduling": "SILENT",
     "description": (
         "Long work that runs in the background on this computer while the conversation carries on: "
         "real research, reading and comparing many sources, writing a report, working through a "

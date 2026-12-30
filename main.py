@@ -1032,6 +1032,8 @@ class JarvisLive:
             coro = self._routine_checkin(options)
         elif name == "news_watch":
             coro = self._routine_news_watch()
+        elif name in ("digest", "digest_midday"):
+            coro = self._routine_digest(name)
         else:
             raise ValueError(f"unknown built-in routine '{name}'")
         asyncio.run_coroutine_threadsafe(coro, loop)
@@ -1058,6 +1060,22 @@ class JarvisLive:
             print("[JARVIS] Proactive check-in.")
         except Exception as e:
             print(f"[Proactive] ⚠️ {e}")
+
+    async def _routine_digest(self, name: str) -> None:
+        """What matters today: mail, calendar, tasks, messages, GitHub."""
+        try:
+            from actions.briefing import briefing
+            text = await asyncio.to_thread(briefing, {"action": "midday" if name == "digest_midday" else "morning"})
+            if not self.session:
+                return
+            await self.session.send_client_content(
+                turns={"role": "user", "parts": [{"text":
+                    "[BRIEFING] Say this digest in casual Vietnamese, short, only what matters. "
+                    "Offer the next actions. Do not call tools unless the user says yes.\n" + text}]},
+                turn_complete=True,
+            )
+        except Exception as e:
+            print(f"[Briefing] digest failed: {e}")
 
     async def _routine_news_watch(self) -> None:
         """New headlines on the watched topics, said aloud — one routine run."""
@@ -1442,14 +1460,10 @@ class JarvisLive:
         # Address form is a property of the language being spoken, so it is
         # stated as a principle rather than a two-language lookup — the model
         # already knows the respectful register of whatever language it is in.
-        _addr = (f"ADDRESS: Always call the user '{_user_name}'."
+        _addr = (f"ADDRESS: Call the user '{_user_name}', or whatever name memory says they prefer."
                  if _user_name
-                 else 'ADDRESS: Address the user with the ordinary respectful form '
-                      'for a superior in the language you are currently speaking — '
-                      '"sir" in English, its everyday equivalent in any other '
-                      'language. Never an archaic or aristocratic form, and never '
-                      'the form from a different language than the one you are '
-                      'speaking in this sentence.')
+                 else "ADDRESS: Use the name memory has for this person. If none is stored, "
+                      "speak naturally without a title. Never 'sir' unless they asked for it.")
         identity_ctx = (
             f"[IDENTITY]\n"
             f"Your name is {self._asst_name}. "
@@ -2026,6 +2040,11 @@ class JarvisLive:
                                 print("[JARVIS] 🔗 Session resumption armed")
                             self._resume_handle = _sru.new_handle
 
+                    _go = getattr(response, "go_away", None)
+                    if _go is not None and self._resume_handle:
+                        print("[JARVIS] Server going away — will resume")
+                        self.request_reconnect(keep_context=True, reason="server idle")
+
                     if response.data:
                         if self._interrupted:
                             pass  # discard: interrupted
@@ -2115,6 +2134,13 @@ class JarvisLive:
                                         "ts": datetime.now().isoformat(),
                                     }))
                             out_buf = []
+                            try:
+                                from core import cancel_window
+                                cancelled = cancel_window.hear(full_in)
+                                if cancelled:
+                                    self.ui.write_log(f"SYS: {cancelled}")
+                            except Exception:
+                                pass
                             confirm_gate.voice_turn(full_in, full_out)
 
                             if self._vision_close_pending:
@@ -3066,14 +3092,25 @@ class JarvisLive:
                     )
                 else:
                     self._conn_backoff = 3
+
+                # Idle Live disconnects are normal. If a resumption handle is
+                # held, reconnect at once and keep the conversation.
+                idle = any(k in err_str.lower() for k in (
+                    "going away", "goaway", "idle", "1000", "1001", "connection closed",
+                    "keepalive", "deadline expired", "session expired"))
+                if idle and self._resume_handle:
+                    self._conn_backoff = 0
+                    print("[JARVIS] Idle disconnect — reconnecting with session context")
             finally:
                 self.session = None
                 # Only save if there was a real conversation (≥3 turns)
-                if len(self._session_log) >= 3:
+                # and this was not a resumable idle drop.
+                if len(self._session_log) >= 3 and not self._resume_handle:
                     self._keep_task(asyncio.create_task(self._save_session_summary()))
 
             self.set_speaking(False)
-            self.ui.set_state("SLEEPING")
+            if not self._resume_handle:
+                self.ui.set_state("SLEEPING")
 
             if self._dashboard:
                 await self._dashboard.broadcast({"type": "status", "state": "sleeping"})

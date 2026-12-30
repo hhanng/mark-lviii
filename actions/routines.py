@@ -125,7 +125,8 @@ TOOL = {
         "monthly_day 1-31 + time | every_minutes + optional between 'HH:MM-HH:MM' | on 'startup' | "
         "on 'idle' + idle_minutes. "
         "The built-in routines are builtin 'briefing' (the opening briefing: news_topic, extra, "
-        "news true/false), 'checkin' (unprompted check-ins: focuses = what they may be about) and "
+        "news true/false), 'digest' (morning what-matters-today), 'digest_midday' (optional mid-day "
+        "check), 'checkin' (unprompted check-ins: focuses = what they may be about) and "
         "'news_watch' (the watched topics' headlines). list = all routines with ids; update = change "
         "one by id or builtin (enabled, when, text, and the options above); remove = delete by id; "
         "run_now = do it now; quiet_hours = 'HH:MM-HH:MM' when unprompted routines stay silent "
@@ -139,7 +140,7 @@ TOOL = {
             "action": {"type": "STRING",
                        "enum": ["add", "list", "update", "remove", "run_now", "quiet_hours"]},
             "id": {"type": "STRING"},
-            "builtin": {"type": "STRING", "enum": ["briefing", "checkin", "news_watch"]},
+            "builtin": {"type": "STRING", "enum": ["briefing", "digest", "digest_midday", "checkin", "news_watch"]},
             "name": {"type": "STRING"},
             "kind": {"type": "STRING", "enum": ["say", "prompt", "task"]},
             "text": {"type": "STRING"},

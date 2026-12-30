@@ -36,9 +36,21 @@ class ProactiveEngine:
 
     def should_trigger(self, last_user_speech: float) -> bool:
         now = time.monotonic()
+        silence, cooldown = self.min_silence_secs, self.check_cooldown
+        try:
+            from memory.config_manager import load_api_keys
+            level = str(load_api_keys().get("proactivity") or "normal").lower()
+        except Exception:
+            level = "normal"
+        if level == "off":
+            return False
+        if level == "low":
+            silence, cooldown = silence * 2, cooldown * 2
+        elif level == "high":
+            silence, cooldown = max(300, silence // 2), max(300, cooldown // 2)
         return (
-            (now - last_user_speech) >= self.min_silence_secs
-            and (now - self._last_triggered) >= self.check_cooldown
+            (now - last_user_speech) >= silence
+            and (now - self._last_triggered) >= cooldown
         )
 
     def mark_triggered(self) -> None:
