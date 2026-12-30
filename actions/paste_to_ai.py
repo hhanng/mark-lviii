@@ -86,10 +86,10 @@ def paste_to_ai(parameters: dict, response=None, player=None, session_memory=Non
 TOOL = {
     "name": "paste_to_ai",
     "description": (
-        "Bring Han's already-open Antigravity, Claude, or Grok Bot window to the front and paste "
+        "ONLY when the user says to use the chat that is already open: bring Han's already-open Antigravity, Claude, or Grok Bot window to the front and paste "
         "a prompt directly into its active chat box so Han sees it live in the same conversation. "
-        "Prefer this over ai_team whenever Han asks to send a message or task to Antigravity, Claude, "
-        "or Grok so no hidden background session is opened. Set press_enter=false by default so Han "
+        "For any new task for Claude or Antigravity use ai_task instead. "
+        "Set press_enter=false by default so Han "
         "can glance and hit Enter, or press_enter=true if Han explicitly asks to send it immediately."
     ),
     "tier": "core",
