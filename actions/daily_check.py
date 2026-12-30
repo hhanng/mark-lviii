@@ -78,11 +78,9 @@ def _events(days: int = 2) -> list[str]:
 def _reminders() -> list[str]:
     if platform.system() != "Darwin":
         return []
-    run = subprocess.run(["osascript", "-e", _REMINDERS_SCRIPT],
-                         capture_output=True, text=True, timeout=45)
-    if run.returncode != 0:
-        raise RuntimeError("Allow Mochi to use Reminders in System Settings > Privacy > Automation.")
-    return [line for line in run.stdout.splitlines() if line.strip()]
+    from core.apple_reminders import list_incomplete
+    rows = list_incomplete()
+    return [f"{r.get('title')} | due {r.get('due') or 'none'}" for r in rows]
 
 
 def _section(title: str, load) -> str:

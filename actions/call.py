@@ -32,8 +32,8 @@ def _handle(contact: str):
         # A unique contact with no recent chat still has a number to call.
         try:
             found = imessage._candidates(lookup)
-        except Exception:
-            found = []
+        except Exception as exc:
+            return None, "", outcome.failed("call", str(exc))
         phones = [p for p in found if str(p.get("handle") or "").startswith("+")]
         names = {imessage._fold_name(p.get("name") or "") for p in phones}
         if len(phones) == 1:
