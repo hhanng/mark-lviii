@@ -230,6 +230,55 @@ def test_language_debug_log_has_no_personal_values(tmp: Path, vault_dir: Path):
     assert "Uncle" not in logged
 
 
+@_with_temp_env
+def test_natural_language_alias_and_text_language_lines(tmp: Path, vault_dir: Path):
+    _write(
+        vault_dir / DIR_PEOPLE / "Sam Nguyen.md",
+        "---\n"
+        "category: relationships\n"
+        "source: owner\n"
+        "trust: trusted\n"
+        "---\n\n"
+        "# Sam Nguyen\n\n"
+        "- Call him Uncle Sam or Sammy.\n"
+        "- Always text him in English.\n",
+    )
+    _write(
+        vault_dir / DIR_PEOPLE / "Lan Tran.md",
+        "---\n"
+        "category: relationships\n"
+        "source: owner\n"
+        "trust: trusted\n"
+        "---\n\n"
+        "# Lan Tran\n\n"
+        "- Hay gọi là Chị Lan, Lan\n"
+        "- Nhắn tin tiếng nào gửi tiếng đó\n",
+    )
+    _write(
+        vault_dir / DIR_PEOPLE / "Minh Le.md",
+        "---\n"
+        "category: relationships\n"
+        "source: owner\n"
+        "trust: trusted\n"
+        "---\n\n"
+        "# Minh Le\n\n"
+        "- Likes English movies and studying English.\n",
+    )
+    v = ObsidianVault(vault_dir)
+    assert v.find_person_contact_hint("Uncle Sam")["title"] == "Sam Nguyen"
+    assert v.find_person_contact_hint("Sammy")["title"] == "Sam Nguyen"
+    sam_lang = v.text_language_for("Uncle Sam")
+    assert sam_lang["policy"] == "en" and sam_lang["rule"] == "note"
+
+    assert v.find_person_contact_hint("Chị Lan")["title"] == "Lan Tran"
+    lan_lang = v.text_language_for("Chị Lan")
+    assert lan_lang["policy"] == "match" and lan_lang["rule"] == "note"
+
+    # Unrelated mention of "English" must NOT be treated as an explicit texting rule
+    minh_lang = v.text_language_for("Minh Le")
+    assert minh_lang["policy"] == "en" and minh_lang["rule"] == "default"
+
+
 if __name__ == "__main__":
     tests = [fn for name, fn in list(globals().items()) if name.startswith("test_") and callable(fn)]
     for fn in tests:

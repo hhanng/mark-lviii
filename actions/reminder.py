@@ -360,6 +360,104 @@ def _add_spoken_routine(message: str, target_dt: datetime) -> str:
         return ""
 
 
+def _remove_spoken_routine(message: str, target_dt: datetime) -> bool:
+    """Remove any matching spoken reminder routine scheduled by _add_spoken_routine."""
+    removed = False
+    try:
+        from core.routines import desktop
+        eng = desktop.engine()
+        if eng is None:
+            return False
+        want_ts = target_dt.timestamp()
+        want_msg = str(message or "").strip()
+        for r in eng.list():
+            if r.get("source") != "reminder":
+                continue
+            rule = (r.get("trigger") or {}).get("rule") or {}
+            at_ts = rule.get("at_ts")
+            ts_match = at_ts is not None and abs(float(at_ts) - want_ts) < 60.0
+            msg_match = not want_msg or str(r.get("text") or "").strip() == want_msg
+            if ts_match and msg_match:
+                if eng.remove(r["id"]):
+                    removed = True
+    except Exception as e:
+        print(f"[Reminder] spoken copy removal failed: {e}")
+    return removed
+
+
+def cancel_reminder(
+    date_str: str,
+    time_str: str,
+    message: str = "",
+    *,
+    os_name: str | None = None,
+) -> bool:
+    """Cancel a previously scheduled OS reminder and its spoken routine copy.
+
+    Returns True if at least one scheduled artifact (plist, script, task, or routine)
+    was found and removed.
+    """
+    try:
+        target_dt = datetime.strptime(f"{date_str.strip()} {time_str.strip()}", "%Y-%m-%d %H:%M")
+    except ValueError:
+        return False
+
+    platform_name = os_name or _get_os()
+    task_name = f"JARVISReminder_{target_dt.strftime('%Y%m%d_%H%M%S')}"
+    cancelled = False
+
+    if platform_name == "mac":
+        label = f"com.jarvis.reminder.{task_name}"
+        plist_path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+        if plist_path.exists():
+            try:
+                subprocess.run(
+                    ["launchctl", "unload", str(plist_path)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+            except Exception as e:
+                print(f"[Reminder] launchctl unload failed: {e}")
+            try:
+                plist_path.unlink(missing_ok=True)
+                cancelled = True
+            except Exception as e:
+                print(f"[Reminder] plist unlink failed: {e}")
+    elif platform_name == "windows":
+        try:
+            res = subprocess.run(
+                ["schtasks", "/Delete", "/TN", task_name, "/F"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", **_CNW,
+            )
+            if res.returncode == 0:
+                cancelled = True
+        except Exception as e:
+            print(f"[Reminder] schtasks delete failed: {e}")
+    else:
+        if shutil.which("systemctl"):
+            try:
+                res = subprocess.run(
+                    ["systemctl", "--user", "stop", f"{task_name}.timer", f"{task_name}.service"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+                if res.returncode == 0:
+                    cancelled = True
+            except Exception as e:
+                print(f"[Reminder] systemctl stop failed: {e}")
+
+    script_path = _scripts_dir() / f"{task_name}.py"
+    if script_path.exists():
+        try:
+            script_path.unlink(missing_ok=True)
+            cancelled = True
+        except Exception as e:
+            print(f"[Reminder] script unlink failed: {e}")
+
+    if _remove_spoken_routine(message, target_dt):
+        cancelled = True
+
+    return cancelled
+
+
 def _mirror_to_cloud(message: str, target_dt: datetime) -> str:
     """Also schedule the reminder on the cloud body, so it reaches the phone
     over Telegram even if this computer is off at that time.

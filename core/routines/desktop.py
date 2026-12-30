@@ -80,6 +80,11 @@ def ensure_digest_routines(engine) -> None:
                    trigger={"type": "time", "rule": {"type": "weekly", "time": "08:05",
                                                      "days": [1, 2, 3, 4, 5, 6, 7]}},
                    system=True, enabled=True, quiet=True)
+    if engine.find_builtin("weekly_review") is None:
+        engine.add(name="Weekly review", kind="builtin", builtin="weekly_review",
+                   trigger={"type": "time", "rule": {"type": "weekly", "time": "20:30",
+                                                     "days": [7]}},
+                   system=True, enabled=True, quiet=True)
 
 
 def attach(host, log=print):

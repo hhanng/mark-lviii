@@ -6,6 +6,7 @@ hour totals, and optional evening-before reminders via ``actions/reminder.py``.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import replace
@@ -20,6 +21,8 @@ from life_modules.storage import (
     valid_iso_date,
     MOCHI_START,
     SHIFTS_REL,
+    _storage_lock,
+    atomic_write_text,
     clean_cell,
     parse_md_table,
     read_note_safe,
@@ -31,6 +34,7 @@ from life_modules.storage import (
 
 WORKPLACE = "Modish Nail Bar"
 ROLE = "Receptionist"
+_REMINDERS_STATE_FILE = ".mochi_shift_reminders.json"
 
 _WEEKDAYS = {
     "monday": 0, "mon": 0,
@@ -281,19 +285,92 @@ def _valid_shift_row(cols: list[str]) -> bool:
         return False
 
 
+def _reminders_state_path(vault_root: Path | str | None = None) -> Path:
+    return resolve_vault_root(vault_root) / _REMINDERS_STATE_FILE
+
+
+def _load_tracked_reminders(vault_root: Path | str | None = None) -> list[dict[str, str]]:
+    path = _reminders_state_path(vault_root)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return [r for r in raw if isinstance(r, dict)]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def _save_tracked_reminders(entries: list[dict[str, str]], vault_root: Path | str | None = None) -> None:
+    path = _reminders_state_path(vault_root)
+    if not entries:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, json.dumps(entries, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+
+
+def cancel_evening_before_reminders(
+    shift_date: str,
+    *,
+    shift_start: str | None = None,
+    vault_root: Path | str | None = None,
+    cancel_fn=None,
+) -> list[dict[str, str]]:
+    """Cancel tracked evening-before reminders for a shift date (optionally filtered by start time)."""
+    with _storage_lock:
+        entries = _load_tracked_reminders(vault_root)
+        if not entries:
+            return []
+        matched: list[dict[str, str]] = []
+        kept: list[dict[str, str]] = []
+        for entry in entries:
+            if entry.get("shift_date") == shift_date and (
+                shift_start is None or entry.get("shift_start") == shift_start
+            ):
+                matched.append(entry)
+            else:
+                kept.append(entry)
+        if not matched:
+            return []
+        fn = cancel_fn
+        if fn is None:
+            from actions.reminder import cancel_reminder as fn
+        for entry in matched:
+            try:
+                fn(
+                    entry.get("reminder_date", ""),
+                    entry.get("reminder_time", ""),
+                    entry.get("message", ""),
+                )
+            except Exception as exc:
+                print(f"[Shifts] failed to cancel evening-before reminder: {exc}")
+        _save_tracked_reminders(kept, vault_root)
+        return matched
+
+
 def upsert_shift(
     shift: Shift,
     vault_root: Path | str | None = None,
     replace_existing: bool = True,
     *,
     preserve_existing: bool = False,
+    cancel_fn=None,
 ) -> tuple[Shift, Path]:
-    """Add or update a Modish shift in the vault."""
+    """Add or update a Modish shift in the vault.
+
+    When an existing shift is replaced, any tracked evening-before reminder for
+    the old shift is cancelled automatically so stale reminders never fire.
+    """
     root = resolve_vault_root(vault_root)
     today_str = datetime.now().strftime("%Y-%m-%d")
     saved = [shift]
+    replaced_old: list[Shift] = []
 
     def _transform(raw: str) -> str:
+        replaced_old.clear()
         ensure_rewritable_note(raw, ("Date", "Day", "Start", "End", "Hours", "Note"), _valid_shift_row)
         existing = _parse_shifts_from_md(raw)
         same_day = [i for i, s in enumerate(existing) if s.date == shift.date]
@@ -324,6 +401,7 @@ def upsert_shift(
                 remove_index = same_day[0]
         if remove_index is not None:
             old = existing.pop(remove_index)
+            replaced_old.append(old)
             new = replace(shift, note=shift.note or old.note)
         existing.append(new)
         saved[0] = new
@@ -334,11 +412,23 @@ def upsert_shift(
         )
 
     path = safe_rmw_note(root, SHIFTS_REL, _transform, default_skeleton=_skeleton(today_str))
+    for old in replaced_old:
+        cancel_evening_before_reminders(
+            old.date,
+            shift_start=old.start,
+            vault_root=root,
+            cancel_fn=cancel_fn,
+        )
     return saved[0], path
 
 
-def remove_shift(shift_date: str, vault_root: Path | str | None = None) -> bool:
-    """Delete a shift on ``shift_date`` (YYYY-MM-DD)."""
+def remove_shift(
+    shift_date: str,
+    vault_root: Path | str | None = None,
+    *,
+    cancel_fn=None,
+) -> bool:
+    """Delete a shift on ``shift_date`` (YYYY-MM-DD) and cancel its evening-before reminder(s)."""
     root = resolve_vault_root(vault_root)
     today_str = datetime.now().strftime("%Y-%m-%d")
     removed = [False]
@@ -359,6 +449,8 @@ def remove_shift(shift_date: str, vault_root: Path | str | None = None) -> bool:
     if not (root / SHIFTS_REL).exists():
         return False
     safe_rmw_note(root, SHIFTS_REL, _transform)
+    if removed[0]:
+        cancel_evening_before_reminders(shift_date, vault_root=root, cancel_fn=cancel_fn)
     return removed[0]
 
 
@@ -391,6 +483,9 @@ def schedule_evening_before_reminder(
     now: datetime | None = None,
     player=None,
     reminder_fn=None,
+    *,
+    vault_root: Path | str | None = None,
+    cancel_fn=None,
 ) -> str:
     """Schedule an optional reminder the evening before the shift using ``actions/reminder.py``."""
     cur = now or datetime.now()
@@ -405,8 +500,30 @@ def schedule_evening_before_reminder(
     if target_dt <= cur:
         return "Skipped evening-before reminder because that time has already passed."
 
+    # Replace any existing reminder for this exact shift so duplicates don't accumulate
+    cancel_evening_before_reminders(
+        shift.date,
+        shift_start=shift.start,
+        vault_root=vault_root,
+        cancel_fn=cancel_fn,
+    )
+
     msg = f"{WORKPLACE} shift tomorrow ({shift.day_name}): {shift.start} to {shift.end}."
     fn = reminder_fn
     if fn is None:
         from actions.reminder import reminder as fn
-    return str(fn({"date": prev_day.isoformat(), "time": reminder_time, "message": msg}, player=player))
+    res = str(fn({"date": prev_day.isoformat(), "time": reminder_time, "message": msg}, player=player))
+    low = res.lower()
+    if not any(err in low for err in ("couldn't", "could not", "already passed", "something went wrong", "i need both")):
+        with _storage_lock:
+            entries = _load_tracked_reminders(vault_root)
+            entries.append({
+                "shift_date": shift.date,
+                "shift_start": shift.start,
+                "shift_end": shift.end,
+                "reminder_date": prev_day.isoformat(),
+                "reminder_time": reminder_time,
+                "message": msg,
+            })
+            _save_tracked_reminders(entries, vault_root)
+    return res

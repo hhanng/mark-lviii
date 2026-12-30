@@ -36,12 +36,18 @@ def work_shifts(parameters: dict, player=None) -> str:
                     "Provide either phrase (e.g. 'I work Saturday 10 to 6') or date + start + end.",
                 )
 
+            had_reminder = any(
+                r.get("shift_date") == shift.date
+                for r in mod._load_tracked_reminders()
+            )
             saved, _ = mod.upsert_shift(shift, replace_existing=True, preserve_existing=(action == "add"))
             rem_msg = ""
             if bool(p.get("remind_evening_before", False)):
                 rem_time = str(p.get("reminder_time") or "20:00").strip()
                 rem_res = mod.schedule_evening_before_reminder(saved, reminder_time=rem_time, player=player)
                 rem_msg = f" {rem_res}"
+            elif action in ("edit", "update") and had_reminder:
+                rem_msg = " Cancelled the previous evening-before reminder."
 
             verb = "Updated" if action in ("edit", "update") else "Saved"
             return (
@@ -59,8 +65,13 @@ def work_shifts(parameters: dict, player=None) -> str:
             if not date_arg:
                 return outcome.failed("work_shifts", "Specify which shift date to remove.")
             d_iso = mod.parse_shift_date(date_arg)
+            had_reminder = any(
+                r.get("shift_date") == d_iso
+                for r in mod._load_tracked_reminders()
+            )
             if mod.remove_shift(d_iso):
-                return f"Removed your {mod.WORKPLACE} shift on {d_iso}."
+                rem_note = " Cancelled its evening-before reminder." if had_reminder else ""
+                return f"Removed your {mod.WORKPLACE} shift on {d_iso}.{rem_note}"
             return f"No {mod.WORKPLACE} shift found on {d_iso}."
 
         if action == "next":

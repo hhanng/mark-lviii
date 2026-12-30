@@ -395,6 +395,130 @@ def test_review_regressions_preserve_data(vault: Path):
     assert "| 2026-12-28 | Skipped | rest day |" in hp.read_text(encoding="utf-8")
 
 
+@_with_temp_vault
+def test_shift_edit_and_delete_cancels_evening_before_reminder(vault: Path):
+    from unittest import mock
+    from actions import reminder as rem_act
+    from core.routines.engine import RoutineEngine
+
+    s1 = shf_mod.Shift(date="2027-01-02", start="10:00", end="18:00", hours=8.0)
+    shf_mod.upsert_shift(s1)
+
+    scheduled = []
+    cancelled = []
+    out = shf_mod.schedule_evening_before_reminder(
+        s1,
+        reminder_time="20:00",
+        now=datetime(2026, 12, 30, 12, 0),
+        reminder_fn=lambda params, player=None: (scheduled.append(params) or "Reminder set for January 01 at 08:00 PM."),
+        cancel_fn=lambda d, t, m: cancelled.append((d, t, m)) or True,
+    )
+    assert "Reminder set" in out and len(scheduled) == 1
+    state_file = vault / shf_mod._REMINDERS_STATE_FILE
+    assert state_file.is_file() and (state_file.stat().st_mode & 0o777) == 0o600
+
+    # Editing the shift must cancel the previous evening-before reminder
+    s1_edited = shf_mod.Shift(date="2027-01-02", start="11:00", end="19:00", hours=8.0)
+    shf_mod.upsert_shift(
+        s1_edited,
+        replace_existing=True,
+        cancel_fn=lambda d, t, m: cancelled.append((d, t, m)) or True,
+    )
+    assert len(cancelled) == 1
+    assert cancelled[0][0] == "2027-01-01" and cancelled[0][1] == "20:00"
+    assert "10:00 to 18:00" in cancelled[0][2]
+    assert not state_file.exists()
+
+    # Re-schedule for edited shift, then deleting the shift must cancel it
+    shf_mod.schedule_evening_before_reminder(
+        s1_edited,
+        reminder_time="19:30",
+        now=datetime(2026, 12, 30, 12, 0),
+        reminder_fn=lambda params, player=None: (scheduled.append(params) or "Reminder set."),
+        cancel_fn=lambda d, t, m: cancelled.append((d, t, m)) or True,
+    )
+    assert shf_mod.remove_shift(
+        "2027-01-02",
+        cancel_fn=lambda d, t, m: cancelled.append((d, t, m)) or True,
+    ) is True
+    assert len(cancelled) == 2
+    assert cancelled[1][0] == "2027-01-01" and cancelled[1][1] == "19:30"
+    assert "11:00 to 19:00" in cancelled[1][2]
+    assert not state_file.exists()
+
+    # Verify actions.reminder.cancel_reminder cleans up mac plist, notify script, and spoken routine
+    with tempfile.TemporaryDirectory() as fake_home:
+        home_path = Path(fake_home)
+        agents_dir = home_path / "Library" / "LaunchAgents"
+        scripts_dir = home_path / ".jarvis" / "reminders"
+        agents_dir.mkdir(parents=True)
+        scripts_dir.mkdir(parents=True)
+        task_name = "JARVISReminder_20270101_193000"
+        plist_path = agents_dir / f"com.jarvis.reminder.{task_name}.plist"
+        script_path = scripts_dir / f"{task_name}.py"
+        plist_path.write_text("<plist/>", encoding="utf-8")
+        script_path.write_text("# test", encoding="utf-8")
+
+        class _DummyHost:
+            ready = staticmethod(lambda: False)
+            idle_seconds = staticmethod(lambda: 0.0)
+            say = staticmethod(lambda *_: None)
+            prompt = staticmethod(lambda *_: None)
+            builtin = staticmethod(lambda *_: None)
+            start_task = staticmethod(lambda *_: None)
+            log = staticmethod(lambda *_: None)
+
+        eng = RoutineEngine(home_path / "routines.json", _DummyHost(), autostart=False)
+        target_dt = datetime(2027, 1, 1, 19, 30)
+        msg = "Modish Nail Bar shift tomorrow (Sat): 11:00 to 19:00."
+        eng.add(
+            name=msg[:60],
+            kind="say",
+            text=msg,
+            trigger={"type": "time", "rule": {"type": "once", "at_ts": target_dt.timestamp()}},
+            source="reminder",
+        )
+        assert len(eng.list()) == 1
+
+        from core.routines import desktop as rt_desktop
+        with mock.patch.object(Path, "home", return_value=home_path), \
+             mock.patch.object(rem_act.subprocess, "run") as mock_run, \
+             mock.patch.object(rt_desktop, "engine", return_value=eng):
+            ok = rem_act.cancel_reminder("2027-01-01", "19:30", msg, os_name="mac")
+        assert ok is True
+        assert not plist_path.exists()
+        assert not script_path.exists()
+        assert eng.list() == []
+        mock_run.assert_called_once()
+
+
+@_with_temp_vault
+def test_weekly_review_builtin_routine_and_prompt_examples(vault: Path):
+    from core.routines import desktop as rt_desktop
+    from core.routines.engine import RoutineEngine
+
+    class _DummyHost:
+        ready = staticmethod(lambda: False)
+        idle_seconds = staticmethod(lambda: 0.0)
+        say = staticmethod(lambda *_: None)
+        prompt = staticmethod(lambda *_: None)
+        builtin = staticmethod(lambda *_: None)
+        start_task = staticmethod(lambda *_: None)
+        log = staticmethod(lambda *_: None)
+
+    eng = RoutineEngine(vault / "routines.json", _DummyHost(), autostart=False)
+    rt_desktop.ensure_digest_routines(eng)
+    wr = eng.find_builtin("weekly_review")
+    assert wr is not None
+    assert wr["enabled"] is True and wr["quiet"] is True
+    assert wr["trigger"]["rule"]["type"] == "weekly"
+    assert wr["trigger"]["rule"]["days"] == [7]
+
+    prompt_text = (Path(__file__).resolve().parent.parent / "core" / "prompt.txt").read_text(encoding="utf-8")
+    for tool_name in ("work_shifts", "expenses", "habits", "weekly_review"):
+        assert tool_name in prompt_text, f"{tool_name} missing from core/prompt.txt"
+
+
 if __name__ == "__main__":
     tests = [fn for name, fn in list(globals().items()) if name.startswith("test_") and callable(fn)]
     for fn in tests:

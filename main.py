@@ -1057,6 +1057,8 @@ class JarvisLive:
             coro = self._routine_evening_summary()
         elif name == "github_sync":
             coro = self._routine_github_sync()
+        elif name == "weekly_review":
+            coro = self._routine_weekly_review()
         else:
             raise ValueError(f"unknown built-in routine '{name}'")
         asyncio.run_coroutine_threadsafe(coro, loop)
@@ -1126,6 +1128,18 @@ class JarvisLive:
             print(f"[Obsidian] Morning GitHub sync: {str(res)[:120]}")
         except Exception as e:
             print(f"[Obsidian] Morning GitHub sync failed: {e}")
+
+    async def _routine_weekly_review(self) -> None:
+        """Scheduled Sunday weekly review: generate/refresh Nhật ký/Tuần YYYY-Www.md."""
+        try:
+            from core import secguard
+            if secguard.is_turn_tainted():
+                return
+            from life_modules.weekly_review import generate_weekly_review
+            res = await asyncio.to_thread(generate_weekly_review)
+            print(f"[Obsidian] Weekly review updated: {res.get('rel_path', '')}")
+        except Exception as e:
+            print(f"[Obsidian] Weekly review routine failed: {e}")
 
     async def _routine_news_watch(self) -> None:
         """New headlines on the watched topics, said aloud — one routine run."""

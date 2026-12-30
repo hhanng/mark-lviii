@@ -111,7 +111,16 @@ _ADDRESS_LINE_RE = re.compile(
 )
 _ALIAS_LINE_RE = re.compile(
     r"^(?:[-*]\s+)?(?:\*\*)?(?:aliases?|biệt danh|biet danh|nickname|aka|"
-    r"also known as|gọi là|goi la|tên gọi|ten goi)(?:\*\*)?\s*:\s*(.+)$",
+    r"also known as|gọi là|goi la|tên gọi|ten goi)(?:\*\*)?\s*(?::|[-–—])\s*(.+)$",
+    re.IGNORECASE,
+)
+_ALIAS_NATURAL_RE = re.compile(
+    r"^(?:[-*]\s+)?(?:"
+    r"(?:(?:i|we)\s+)?call\s+(?:him|her|them)\s+"
+    r"|(?:also\s+)?(?:called|known\s+as|goes\s+by|nicknamed)\s+"
+    r"|(?:(?:tôi|toi|mình|minh|han han)\s+)?(?:(?:hay|thường|thuong)\s+)?gọi\s+(?:(?:anh|chị|chi|cô|co|chú|chu|dì|di|em|bạn|ban)\s+(?:ấy\s+|ay\s+)?)?là\s+"
+    r"|(?:biệt danh|biet danh|tên gọi|ten goi)\s+(?:là|la)\s+"
+    r")(.+)$",
     re.IGNORECASE,
 )
 _CONTACT_LINE_RE = re.compile(
@@ -120,8 +129,11 @@ _CONTACT_LINE_RE = re.compile(
 )
 _TEXT_LANG_LINE_RE = re.compile(
     r"^(?:[-*]\s+)?(?:\*\*)?(?:text_language|message_language|ngôn ngữ nhắn tin|ngon ngu nhan tin)"
-    r"(?:\*\*)?\s*:\s*(.+)$",
+    r"(?:\*\*)?\s*(?::|[-–—]|là|la)\s*(.+)$",
     re.IGNORECASE,
+)
+_TEXT_LANG_CONTEXT_TOKENS = (
+    "text", "message", "messaging", "nhan", "gui", "reply", "tra loi", "ngon ngu", "language",
 )
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]")
 _MEMBER_HEADING_RE = re.compile(
@@ -255,18 +267,54 @@ def normalize_text_language(raw: str) -> str:
     )
     match_phrases = (
         "tieng nao gui tieng do",
+        "tieng nao nhan tieng do",
+        "noi tieng gi nhan tieng do",
+        "noi gi gui nay",
         "gui bang tieng",
         "tieng han han noi",
         "same language",
+        "match language",
+        "match my language",
+        "language i speak",
+        "language i spoke",
+        "whatever language",
         "language the owner spoke",
         "as the owner spoke",
         "match the owner",
         "theo tieng nguoi noi",
     )
-    if any(phrase in val for phrase in en_phrases):
-        return "en"
     if any(phrase in val for phrase in match_phrases):
         return "match"
+    if any(phrase in val for phrase in en_phrases):
+        return "en"
+    return ""
+
+
+def _infer_natural_text_language_line(line: str) -> str:
+    """Infer 'en' or 'match' from a natural-language sentence about texting language."""
+    val = fold_vi(str(line or "")).strip()
+    val = re.sub(r"^[-*#\s]+", "", val)
+    val = re.sub(r"\s+", " ", val)
+    if not val or len(val) > 180:
+        return ""
+    if not any(tok in val for tok in _TEXT_LANG_CONTEXT_TOKENS):
+        return ""
+    direct = normalize_text_language(val)
+    if direct:
+        return direct
+    if any(
+        phrase in val
+        for phrase in (
+            "in english",
+            "english only",
+            "bang tieng anh",
+            "nhan tieng anh",
+            "gui tieng anh",
+            "tieng anh thoi",
+            "chi tieng anh",
+        )
+    ):
+        return "en"
     return ""
 
 
@@ -285,14 +333,21 @@ def parse_note_text_language(
 ) -> str:
     meta = meta or {}
     raw = str(meta.get("text_language") or meta.get("message_language") or "").strip()
-    if not raw:
-        blob = (str(owner_text or "") + "\n" + _FACT_META_RE.sub("", str(mochi_inner or "")))
-        for line in blob.splitlines():
-            m = _TEXT_LANG_LINE_RE.match(line.strip())
-            if m:
-                raw = m.group(1).strip()
-                break
-    return normalize_text_language(raw)
+    if raw:
+        return normalize_text_language(raw)
+    blob = (str(owner_text or "") + "\n" + _FACT_META_RE.sub("", str(mochi_inner or "")))
+    lines = [line.strip() for line in blob.splitlines() if line.strip()]
+    for line in lines:
+        m = _TEXT_LANG_LINE_RE.match(line)
+        if m:
+            parsed = normalize_text_language(m.group(1).strip())
+            if parsed:
+                return parsed
+    for line in lines:
+        inferred = _infer_natural_text_language_line(line)
+        if inferred:
+            return inferred
+    return ""
 
 
 def load_address_book() -> dict[str, Any]:
@@ -1802,12 +1857,12 @@ class ObsidianVault:
             aliases.extend(a.strip() for a in raw_aliases.split(",") if a.strip())
         for raw_ln in note_rule_text(note).splitlines():
             s = _FACT_META_RE.sub("", raw_ln).strip()
-            alias_m = _ALIAS_LINE_RE.match(s)
+            alias_m = _ALIAS_LINE_RE.match(s) or _ALIAS_NATURAL_RE.match(s)
             if alias_m:
                 aliases.extend(
-                    part.strip(" .")
-                    for part in re.split(r"[,;/]| và | and ", alias_m.group(1))
-                    if part.strip(" .")
+                    part.strip(" .\"'")
+                    for part in re.split(r"[,;/]| và | and | or | hoặc ", alias_m.group(1))
+                    if part.strip(" .\"'")
                 )
             contact_m = _CONTACT_LINE_RE.match(s)
             if contact_m and contact_m.group(1).strip():
