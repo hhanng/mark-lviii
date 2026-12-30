@@ -75,7 +75,9 @@ from memory.config_manager     import (
     get_brief_enabled, get_media_resolution, get_proactive_audio_enabled,
     get_push_to_talk_enabled, get_thinking_enabled, get_turn_tuning, get_voice,
     get_wake_word_enabled, save_wake_word_enabled,    get_input_device, get_output_device,
+    get_input_gain, get_input_autogain,
 )
+from core.hearing import AutoGain, DropLog, barge_in_ready
 from core                     import gemini as _gemini
 from core.plugin_loader        import discover_plugins
 from core                      import undo as undo_stack
@@ -639,6 +641,9 @@ class JarvisLive:
         self._ptt                  = None    # core.hotkey.PushToTalk
         self._out_level            = 0.0     # level of the audio being played right now
         self._echo                 = EchoGuard()
+        self._gain                 = AutoGain()
+        self._drop_log             = DropLog()
+        self._barge_run            = 0
         # `stream.write()` returns when the buffer accepts the audio, not when the
         # speaker has finished with it, so sound is still in the room after the
         # speaking flag drops. Streaming the microphone during that gap is how an
@@ -1679,7 +1684,8 @@ class JarvisLive:
             elif name == "screen_process":
                 import time as _t_mod
                 _now = _t_mod.monotonic()
-                _cooldown = 4.0  # seconds — covers echo window after speaking ends
+                # Only long enough for the speakers to finish, not a fixed 4 s.
+                _cooldown = max(0.4, float(getattr(self, "_out_latency", 0.2)) + _TAIL_MARGIN)
                 if self._vision_busy or (_now - self._vision_last_time) < _cooldown:
                     _wait = max(0, _cooldown - (_now - self._vision_last_time))
                     print(f"[Vision] ⏳ Cooldown active ({_wait:.1f}s remaining) — ignoring duplicate call")
@@ -1883,6 +1889,7 @@ class JarvisLive:
             # Locked (core/inputlock): this computer's microphone is not
             # listened to at all - not even for the wake word.
             if inputlock.held():
+                self._drop_log.dropped("input lock")
                 return
             # ── Wake-word gate ───────────────────────────────────────────────
             # While asleep, the mic audio NEVER goes to Gemini (nothing is
@@ -1895,25 +1902,42 @@ class JarvisLive:
                 det = self._wake_detector
                 if det is not None:
                     det.feed(indata)
+                self._drop_log.dropped("wake word sleep")
                 return
+            try:
+                indata = self._gain.apply(
+                    indata, get_input_gain(), get_input_autogain())
+            except Exception:
+                pass
             with self._speaking_lock:
                 jarvis_speaking = self._is_speaking
 
             # ── Barge-in ─────────────────────────────────────────────────────
-            # While JARVIS talks the mic is not streamed, but it is still worth
-            # listening to locally: if the user starts speaking, cut the answer
-            # short the way a person would stop when interrupted.
-            #
-            # The whole difficulty is echo — on speakers the mic hears JARVIS.
-            # So the test is not "is the mic loud" but "is the mic louder than
-            # the echo of what we are playing right now", sustained long enough
-            # that a cough or a keystroke cannot trigger it.
+            # While Mochi talks, stream the mic only when EchoGuard says the
+            # block is a different voice, sustained long enough that a cough
+            # cannot cut the reply. "Mochi, stop" is still recognised locally.
             if jarvis_speaking:
-                # Nothing is streamed while JARVIS talks. The one thing listened
-                # for is "Mochi, stop", recognised on this Mac (core/stop_word).
-                if not self.ui.muted and (not self._ptt_enabled or self._ptt_held):
-                    self._stop_word.speaking()
-                return
+                if self.ui.muted:
+                    self._drop_log.dropped("muted")
+                    return
+                if self._ptt_enabled and not self._ptt_held:
+                    self._drop_log.dropped("push-to-talk")
+                    return
+                self._stop_word.speaking()
+                try:
+                    voiced = self._echo.is_user_speech(
+                        indata, SEND_SAMPLE_RATE, _pcm_level(indata))
+                except Exception:
+                    voiced = False
+                self._barge_run = self._barge_run + 1 if voiced else 0
+                if not barge_in_ready(self._echo, self._barge_run):
+                    self._drop_log.dropped("speaking")
+                    return
+                self._barge_run = 0
+                loop.call_soon_threadsafe(self.interrupt)
+                # Fall through and stream this block so the interruption is heard.
+            else:
+                self._barge_run = 0
 
             # ── Echo tail ────────────────────────────────────────────────────
             # The speaking flag has dropped but the speakers have not finished.
@@ -1925,9 +1949,11 @@ class JarvisLive:
                 try:
                     if not self._echo.is_user_speech(
                             indata, SEND_SAMPLE_RATE, _pcm_level(indata)):
+                        self._drop_log.dropped("echo tail")
                         return
                     self._tail_until = 0.0      # a real voice ends the tail early
                 except Exception:
+                    self._drop_log.dropped("echo tail")
                     return
             elif self._echo._hist:
                 self._echo.reset()
@@ -1937,10 +1963,19 @@ class JarvisLive:
             # opens it, which is the whole point: nothing leaves the machine
             # unless you are holding the key.
             if self._ptt_enabled and not self._ptt_held:
+                self._drop_log.dropped("push-to-talk")
                 return
-            
+
+            if self.ui.muted:
+                self._drop_log.dropped("muted")
+                return
+            if self._phone_active:
+                self._drop_log.dropped("phone mic")
+                return
+
             if not self.ui.muted and not self._phone_active:
-                data = indata.tobytes()
+                self._drop_log.heard()
+                data = np.asarray(indata, dtype=np.int16).tobytes()
                 loop.call_soon_threadsafe(
                     self.out_queue.put_nowait,
                     {"data": data, "mime_type": "audio/pcm"}

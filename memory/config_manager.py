@@ -253,17 +253,11 @@ def save_thinking_enabled(enabled: bool) -> None:
 def get_turn_tuning() -> dict:
     """How eagerly the server decides you have stopped speaking.
 
-    OFF by default, and that default was earned. Cutting turns shorter looks
-    like a free speed win and is not: proactive audio has to judge whether an
-    utterance was even addressed to the assistant, and a turn clipped early
-    gives it less to judge, so it stays quiet — and the reply to your first
-    sentence only arrives once your second one has given it enough context.
-    That reads as the assistant being a turn behind, which is far worse than
-    the fraction of a second the tuning saves.
-
-    Turn it on with "turn_tuning": {"enabled": true} if your own microphone and
-    speaking pace suit it. `silence_ms` is the one that is felt: the pause the
-    server sits through before accepting your turn is over.
+    On by default. start_of_speech_sensitivity HIGH is what lets a quiet
+    MacBook mic, including casual Vietnamese, start a turn. Set
+    "turn_tuning": {"enabled": false} to fall back to the server defaults.
+    `silence_ms` is the pause the server sits through before accepting that
+    the turn is over.
     """
     cfg = load_api_keys().get("turn_tuning")
     cfg = cfg if isinstance(cfg, dict) else {}
@@ -275,12 +269,14 @@ def get_turn_tuning() -> dict:
             return default
 
     return {
-        "enabled":    bool(cfg.get("enabled", False)),
+        # On by default so a quiet laptop mic is noticed. Casual Vietnamese on a
+        # MacBook Air often starts softly; HIGH start sensitivity catches that.
+        "enabled":    bool(cfg.get("enabled", True)),
         "silence_ms": _int("silence_ms", 550, 200, 3000),
         "prefix_ms":  _int("prefix_ms", 150, 0, 1000),
         # "high" = quicker to decide speech has ended.
         "end_sensitivity":   str(cfg.get("end_sensitivity", "high")).lower(),
-        "start_sensitivity": str(cfg.get("start_sensitivity", "default")).lower(),
+        "start_sensitivity": str(cfg.get("start_sensitivity", "high")).lower(),
     }
 
 
@@ -296,16 +292,30 @@ def save_turn_tuning(values: dict) -> None:
 
 
 def get_proactive_audio_enabled() -> bool:
-    """Whether the model gets to decide an utterance was not aimed at it and
-    stay quiet.
+    """Whether the model may decide an utterance was not aimed at it and stay quiet.
 
-    On by default — it is what stops the assistant answering the room. But it
-    is also the first thing to switch off if replies ever seem to arrive a turn
-    late: what looks like lag is usually the model having judged your previous
-    sentence as not addressed to it, and only changing its mind once the next
-    one arrives.
+    Off by default. On a personal laptop that judgement is what makes Mochi
+    seem deaf: it hears the sentence and chooses not to answer. Wake-word mode
+    is the exception — the mic is already gated locally, so the model may stay
+    quiet for speech that was not meant for it. An explicit config value wins.
     """
-    return bool(load_api_keys().get("proactive_audio", True))
+    data = load_api_keys()
+    if "proactive_audio" in data:
+        return bool(data.get("proactive_audio"))
+    return bool(data.get("wake_word_enabled", False))
+
+
+def get_input_gain() -> float:
+    """Fixed microphone gain. 1.0 leaves the samples unchanged."""
+    try:
+        return max(0.25, min(8.0, float(load_api_keys().get("input_gain", 1.0))))
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def get_input_autogain() -> bool:
+    """Lift quiet laptop-mic speech toward a normal speaking level."""
+    return bool(load_api_keys().get("input_autogain", True))
 
 
 def save_proactive_audio_enabled(enabled: bool) -> None:
