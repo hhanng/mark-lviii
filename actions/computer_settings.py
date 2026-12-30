@@ -487,17 +487,103 @@ def pause_video():      pyautogui.press("space")
 # video app — without its window having focus. On Linux, playerctl talks to the
 # players directly (MPRIS), where an X key name may not exist.
 
-def _media(key: str, playerctl_cmd: str) -> None:
+# NX_KEYTYPE_* from IOKit hidsystem/ev_keymap.h. pyautogui.press("playpause")
+# is not a real macOS media key, so the song never toggles.
+_NX_MEDIA = {"playpause": 16, "nexttrack": 17, "prevtrack": 18, "stop": 16}
+
+
+def _post_macos_media_key(key_type: int) -> bool:
+    """Post a system-defined media key down and up. Returns True if posted."""
+    try:
+        from AppKit import NSEvent, NSSystemDefined
+        from Quartz import CGEventPost, kCGHIDEventTap
+    except Exception:
+        return False
+    try:
+        for down in (True, False):
+            flags = 0xA00 if down else 0xB00
+            data1 = (int(key_type) << 16) | ((0xA if down else 0xB) << 8)
+            event = NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
+                NSSystemDefined, (0.0, 0.0), flags, 0, 0, None, 8, data1, -1,
+            )
+            CGEventPost(kCGHIDEventTap, event.CGEvent())
+        return True
+    except Exception as exc:
+        print(f"[media] NSEvent media key failed: {exc}")
+        return False
+
+
+def _mac_player_state() -> str:
+    """'playing', 'paused', or '' if neither Spotify nor Music is running."""
+    script = '''
+    if application "Spotify" is running then
+        tell application "Spotify" to return player state as string
+    else if application "Music" is running then
+        tell application "Music" to return player state as string
+    else
+        return ""
+    end if
+    '''
+    try:
+        run = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=4)
+        return (run.stdout or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def _mac_player_command(command: str) -> bool:
+    script = f'''
+    if application "Spotify" is running then
+        tell application "Spotify" to {command}
+        return "ok"
+    else if application "Music" is running then
+        tell application "Music" to {command}
+        return "ok"
+    else
+        return ""
+    end if
+    '''
+    try:
+        run = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=4)
+        return (run.stdout or "").strip() == "ok"
+    except Exception:
+        return False
+
+
+def _media(key: str, playerctl_cmd: str) -> str:
+    """Send a media key and say whether playback actually changed."""
     if _OS == "Linux" and shutil.which("playerctl"):
         subprocess.run(["playerctl", playerctl_cmd], capture_output=True, timeout=5)
-        return
+        return outcome.unverified("computer_settings", "playerctl was sent; this player did not report back",
+                                  wanted=playerctl_cmd)
+    if _OS == "Darwin":
+        before = _mac_player_state()
+        posted = _post_macos_media_key(_NX_MEDIA.get(key, 16))
+        command = {"playpause": "playpause", "nexttrack": "next track",
+                   "prevtrack": "previous track", "stop": "pause"}.get(key, "playpause")
+        if not posted:
+            posted = _mac_player_command(command)
+        time.sleep(0.25)
+        after = _mac_player_state()
+        if before and after and before != after:
+            return outcome.done("computer_settings", wanted=key, player_state=after, verified=True)
+        if key in ("nexttrack", "prevtrack") and posted and after:
+            return outcome.unverified("computer_settings",
+                                      "the track key was sent; the player did not report a new state",
+                                      wanted=key, player_state=after)
+        return outcome.unverified(
+            "computer_settings",
+            "the media key was sent, but playback could not be confirmed",
+            wanted=key, posted=posted)
     pyautogui.press(key)
+    return outcome.unverified("computer_settings", "the media key was sent; playback was not read back",
+                              wanted=key)
 
 
-def media_play_pause(): _media("playpause", "play-pause")
-def media_next():       _media("nexttrack", "next")
-def media_previous():   _media("prevtrack", "previous")
-def media_stop():       _media("stop", "stop")
+def media_play_pause(): return _media("playpause", "play-pause")
+def media_next():       return _media("nexttrack", "next")
+def media_previous():   return _media("prevtrack", "previous")
+def media_stop():       return _media("stop", "stop")
 
 
 # Seconds one arrow key moves YouTube and most web players. Players differ and
@@ -1097,6 +1183,16 @@ def computer_settings(
             return outcome.failed("computer_settings",
                                   "no text was given to type", wanted=action)
         enter_after = str(params.get("press_enter", "false")).lower() in ("true", "1", "yes")
+        from core import confirm as _confirm, secguard as _secguard
+        _front = _secguard.frontmost_is_sensitive()
+        if _front:
+            return _confirm.request(
+                key=f"cs_sensitive:{_front}",
+                title=f"Type into sensitive app '{_front}'",
+                detail=f"{text[:100]}{' + Enter' if enter_after else ''}",
+                run=lambda: (type_text(text, press_enter_after=enter_after),
+                             outcome.done("computer_settings", wanted=action, typed=text[:60]))[1],
+            )
         type_text(text, press_enter_after=enter_after)
         return outcome.done("computer_settings", wanted=action,
                             typed=text[:60])
@@ -1107,6 +1203,20 @@ def computer_settings(
             return outcome.failed("computer_settings",
                                   "no key was given to press", wanted=action)
         times = max(1, min(20, _number(params.get("times")) or 1))
+        from core import confirm as _confirm, secguard as _secguard
+        _front = _secguard.frontmost_is_sensitive()
+        if _front:
+            def _do_keys():
+                for _ in range(times):
+                    press_key(key)
+                return outcome.done("computer_settings", wanted=action, key=key,
+                                    times=times if times > 1 else None)
+            return _confirm.request(
+                key=f"cs_sensitive:{_front}",
+                title=f"Press '{key}' in sensitive app '{_front}'",
+                detail=f"key={key} x{times}",
+                run=_do_keys,
+            )
         for _ in range(times):
             press_key(key)
         return outcome.done("computer_settings", wanted=action, key=key,
@@ -1184,6 +1294,17 @@ def computer_settings(
     func = ACTION_MAP.get(action)
     if not func:
         return _suggest(raw_action or description)
+
+    if action in ("paste", "enter", "cut", "select_all", "open_run", "undo", "redo", "delete", "backspace"):
+        from core import confirm as _confirm, secguard as _secguard
+        _front = _secguard.frontmost_is_sensitive()
+        if _front:
+            return _confirm.request(
+                key=f"cs_sensitive:{_front}",
+                title=f"Run '{action}' in sensitive app '{_front}'",
+                detail=action,
+                run=lambda: (func(), outcome.done("computer_settings", wanted=action))[1],
+            )
 
     # ── Capture "before" so the change can be taken back ─────────────────────
     # Read-then-write is the whole mechanism for settings: there is no clever
@@ -1295,6 +1416,12 @@ def computer_settings(
                 wanted=action, value=now)
         return outcome.done("computer_settings", wanted=action,
                             **{kind: now}, changed_by=step, verified=True)
+
+    if action in ("media_play_pause", "play_pause_media", "media_next", "next_track",
+                  "media_previous", "previous_track", "media_stop"):
+        result = func()
+        return result or outcome.unverified("computer_settings", "media key sent; playback not confirmed",
+                                            wanted=action)
 
     return outcome.done("computer_settings", wanted=action,
                         times=times if times > 1 else None)

@@ -418,8 +418,13 @@ class TaskEngine:
                 # again costs quota and, for anything that acts, does it twice.
                 if sig not in seen:
                     self._event(tid, "tool", f"{call['name']} {self._arg_hint(call.get('args'))}")
-                    seen[sig] = tools.execute(call["name"], call.get("args") or {})
-                results.append({"id": call["id"], "name": call["name"], "result": seen[sig]})
+                    res_val = tools.execute(call["name"], call.get("args") or {})
+                    # Only cache non-failed results so transient web/fetch failures can be retried once.
+                    if not str(res_val).startswith("status=failed "):
+                        seen[sig] = res_val
+                    results.append({"id": call["id"], "name": call["name"], "result": res_val})
+                else:
+                    results.append({"id": call["id"], "name": call["name"], "result": seen[sig]})
             if len(results) < len(calls):
                 # Stopped mid-round: drop the unanswered model turn rather than
                 # checkpoint a call with no result, which the next request would reject.
@@ -488,10 +493,13 @@ class TaskEngine:
 
     def _copy_inputs(self, tid: str, files) -> list[str]:
         import shutil
+        from core import secguard
         names = []
         dest = self.store.workdir(tid) / "inputs"
         for f in files or []:
             src = Path(str(f))
+            if secguard.is_secret_path(src):
+                continue
             if not src.is_file() or src.stat().st_size > 50_000_000:
                 continue
             dest.mkdir(parents=True, exist_ok=True)

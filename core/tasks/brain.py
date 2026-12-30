@@ -93,7 +93,8 @@ def _ask_gemini(model: str, system: str, turns: list, decls) -> dict:
     from core import gemini
 
     cfg = {"system_instruction": system,
-           "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True)}
+           "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
+           "thinking_config": types.ThinkingConfig(thinking_budget=-1)}
     if decls:
         cfg["tools"] = [{"function_declarations": decls}]
     client = gemini.client(timeout_ms=120_000)
@@ -101,10 +102,16 @@ def _ask_gemini(model: str, system: str, turns: list, decls) -> dict:
         resp = client.models.generate_content(model=model, contents=to_gemini(turns),
                                               config=types.GenerateContentConfig(**cfg))
     except Exception as e:
-        if "signature" not in str(e).lower():
+        low = str(e).lower()
+        if "thinking" in low:
+            cfg.pop("thinking_config", None)
+            resp = client.models.generate_content(model=model, contents=to_gemini(turns),
+                                                  config=types.GenerateContentConfig(**cfg))
+        elif "signature" in low:
+            resp = client.models.generate_content(model=model, contents=to_gemini(turns, signatures=False),
+                                                  config=types.GenerateContentConfig(**cfg))
+        else:
             raise
-        resp = client.models.generate_content(model=model, contents=to_gemini(turns, signatures=False),
-                                              config=types.GenerateContentConfig(**cfg))
     cand = (resp.candidates or [None])[0]
     text, calls = [], []
     for part in (getattr(getattr(cand, "content", None), "parts", None) or []):

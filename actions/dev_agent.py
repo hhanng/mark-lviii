@@ -250,7 +250,14 @@ Code for {file_path}:"""
         response = model.generate_content(prompt)
         code = _strip_fences(response.text)
 
-        full_path = project_dir / file_path
+        from core import secguard
+        full_path = (project_dir / file_path).resolve()
+        try:
+            full_path.relative_to(project_dir.resolve())
+        except ValueError:
+            raise ValueError(f"Blocked path traversal outside project_dir: {file_path}")
+        if secguard.is_protected_write_path(full_path):
+            raise ValueError(f"Blocked write to protected path: {full_path}")
         full_path.parent.mkdir(parents=True, exist_ok=True)
         full_path.write_text(code, encoding="utf-8")
 
@@ -266,15 +273,20 @@ def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
     if not dependencies:
         return "No external dependencies."
 
+    _safe_pkg = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*([<>=!~]+[A-Za-z0-9._*,]+)?$")
     to_install = []
     for dep in dependencies:
-        pkg_name = re.split(r"[>=<!]", dep)[0].strip()
+        dep_s = str(dep).strip()
+        if not dep_s or dep_s.startswith("-") or not _safe_pkg.match(dep_s):
+            print(f"[DevAgent] ⛔ Rejected unsafe dependency spec: {dep_s!r}")
+            continue
+        pkg_name = re.split(r"[>=<!~]", dep_s)[0].strip()
         result = subprocess.run(
             [sys.executable, "-m", "pip", "show", pkg_name],
             capture_output=True, text=True
         )
         if result.returncode != 0:
-            to_install.append(dep)
+            to_install.append(dep_s)
         else:
             print(f"[DevAgent] ✓ Already installed: {pkg_name}")
 
@@ -298,15 +310,18 @@ def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
         return f"Install error (non-fatal): {e}"
 
 def _open_vscode(project_dir: Path) -> bool:
+    import shutil
     vscode_candidates = [
-        "code",
+        shutil.which("code"),
         rf"C:\Users\{Path.home().name}\AppData\Local\Programs\Microsoft VS Code\bin\code.cmd",
         r"C:\Program Files\Microsoft VS Code\bin\code.cmd",
     ]
     for cmd in vscode_candidates:
+        if not cmd or not Path(cmd).exists():
+            continue
         try:
             subprocess.Popen(
-                [cmd, str(project_dir)],
+                [str(cmd), str(project_dir)],
                 shell=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL
@@ -784,6 +799,9 @@ def _resolve_folder(raw: str) -> Path | None:
 
 def _refusal(folder: Path) -> str:
     """Why this folder must not be handed to a model to rewrite, or ''."""
+    from core import secguard
+    if secguard.is_protected_write_path(folder):
+        return "That is a protected folder (Mochi repo, dotfiles, or Library) — I will not let a model rewrite it."
     home = Path.home().resolve()
     if folder == home or folder.parent == folder:
         return "That is your whole home folder or a drive — pick a project folder inside it, sir."
@@ -1600,6 +1618,8 @@ def dev_agent(
     folder       = str(p.get("folder") or "").strip()
     if mode == "status":
         return _status_report()
+    if mode not in ("", "build", "improve"):
+        return f"Unknown dev_agent mode '{mode}'. Use status, build, or improve."
     if mode == "improve" or (folder and mode != "build"):
         if not description:
             return "Tell me what to change in the folder, sir."

@@ -57,13 +57,24 @@ def routines(parameters: dict, player=None) -> str:
             if trigger is None:
                 return outcome.failed("routines", "say when: at, time (+ days), monthly_day, "
                                                   "every_minutes, or on = startup | idle")
-            r = eng.add(name=a.get("name") or a.get("text") or "", kind=kind, text=a.get("text") or "",
-                        trigger=trigger, deliver=a.get("deliver") or "voice",
-                        agent=a.get("agent") or "general", minutes=a.get("minutes") or 10,
-                        quiet=a.get("quiet"))
-            return outcome.done("routines", id=r["id"], name=r["name"], when=eng.describe(r),
-                                next=datetime.fromtimestamp(r["next_ts"]).strftime("%Y-%m-%d %H:%M")
-                                if r.get("next_ts") else None)
+            def _do_add() -> str:
+                r = eng.add(name=a.get("name") or a.get("text") or "", kind=kind, text=a.get("text") or "",
+                            trigger=trigger, deliver=a.get("deliver") or "voice",
+                            agent=a.get("agent") or "general", minutes=a.get("minutes") or 10,
+                            quiet=a.get("quiet"))
+                return outcome.done("routines", id=r["id"], name=r["name"], when=eng.describe(r),
+                                    next=datetime.fromtimestamp(r["next_ts"]).strftime("%Y-%m-%d %H:%M")
+                                    if r.get("next_ts") else None)
+
+            if kind in ("prompt", "task"):
+                from core import confirm
+                return confirm.request(
+                    key="routine_add",
+                    title=f"Add {kind} routine '{a.get('name') or (a.get('text') or '')[:40]}'",
+                    detail=str(a.get("text") or "")[:200],
+                    run=_do_add,
+                )
+            return _do_add()
 
         if action == "quiet_hours":
             value = eng.set_quiet_hours(a.get("between") or "")
@@ -92,20 +103,46 @@ def routines(parameters: dict, player=None) -> str:
                 fields["options"] = options
             if not fields:
                 return outcome.failed("routines", "update needs something to change")
-            r = eng.update(rid, **fields)
-            if r.get("builtin") == "briefing" and "enabled" in fields:
-                try:
-                    desktop.mirror_brief_switch(r["enabled"])
-                except Exception as e:
-                    print(f"[Routines] MORNING BRIEF setting not updated: {e}")
-            return outcome.done("routines", id=r["id"], name=r["name"], enabled=r["enabled"],
-                                when=eng.describe(r), changed=",".join(fields))
+            def _do_update() -> str:
+                r = eng.update(rid, **fields)
+                if r.get("builtin") == "briefing" and "enabled" in fields:
+                    try:
+                        desktop.mirror_brief_switch(r["enabled"])
+                    except Exception as e:
+                        print(f"[Routines] MORNING BRIEF setting not updated: {e}")
+                return outcome.done("routines", id=r["id"], name=r["name"], enabled=r["enabled"],
+                                    when=eng.describe(r), changed=",".join(fields))
+
+            existing = next((x for x in eng.list() if x.get("id") == rid), None)
+            _needs_gate = False
+            if existing and existing.get("kind") in ("prompt", "task") and ("text" in fields or fields.get("enabled") or "trigger" in fields):
+                _needs_gate = True
+            if existing and existing.get("builtin") and options and ("extra" in options or "focuses" in options):
+                _needs_gate = True
+            if _needs_gate:
+                from core import confirm
+                return confirm.request(
+                    key=f"routine_update:{rid}",
+                    title=f"Update routine '{existing.get('name')}'",
+                    detail=str(fields.get("text") or options or fields)[:200],
+                    run=_do_update,
+                )
+            return _do_update()
 
         if action == "remove":
             return (outcome.done("routines", removed=rid) if eng.remove(rid)
                     else outcome.failed("routines", "no routine with that id"))
 
         if action == "run_now":
+            existing = next((x for x in eng.list() if x.get("id") == rid), None)
+            if existing and existing.get("kind") in ("prompt", "task"):
+                from core import confirm
+                return confirm.request(
+                    key=f"routine_run:{rid}",
+                    title=f"Run {existing.get('kind')} routine '{existing.get('name')}' now",
+                    detail=str(existing.get("text") or "")[:200],
+                    run=lambda: outcome.done("routines", id=rid, result=eng.run_now(rid)),
+                )
             return outcome.done("routines", id=rid, result=eng.run_now(rid))
 
         return outcome.failed("routines", f"unknown action '{action}'")

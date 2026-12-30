@@ -197,20 +197,25 @@ _RATES = {"input": 16000, "output": 24000}
 
 
 def _avoid_iphone_mic() -> None:
-    """macOS makes a nearby iPhone the default microphone (Continuity). Use the
-    Mac's own instead; a microphone the user picked by name still wins."""
+    """macOS makes a nearby iPhone the default microphone (Continuity), often under
+    the owner's device name rather than 'iPhone'. Always prefer the Mac's built-in
+    microphone over iPhone / Continuity / Camo mics."""
     if sys.platform != "darwin":
         return
     try:
         import sounddevice as sd
 
-        if "iphone" not in str(sd.query_devices(kind="input").get("name", "")).lower():
+        cur_name = str(sd.query_devices(kind="input").get("name", "")).lower()
+        mac_keywords = ("macbook", "built-in", "imac", "mac mini", "mac studio")
+        if any(k in cur_name for k in mac_keywords):
             return
         for idx, dev in enumerate(sd.query_devices()):
-            if dev.get("max_input_channels", 0) > 0 and "iphone" not in str(dev.get("name", "")).lower():
-                sd.default.device = (idx, None)
-                print(f"[Audio] using {dev.get('name')} instead of the iPhone microphone")
-                return
+            if dev.get("max_input_channels", 0) > 0:
+                name = str(dev.get("name", "")).lower()
+                if any(k in name for k in mac_keywords):
+                    sd.default.device = (idx, None)
+                    print(f"[Audio] using Mac mic '{dev.get('name')}' instead of '{cur_name}'")
+                    return
     except Exception as e:
         print(f"[Audio] could not check the default microphone: {e}")
 
@@ -298,12 +303,19 @@ def _query() -> dict[str, list[str]]:
             """(index, name) for named, non-pseudo devices on one side that can
             be opened at the rate that side runs at."""
             chan = "max_input_channels" if kind == "input" else "max_output_channels"
+            _mac_mic_only = (sys.platform == "darwin" and kind == "input")
+            _mac_keys = ("macbook", "built-in", "imac", "mac mini", "mac studio")
             found, seen = [], set()
             for idx, dev in enumerate(devices):
                 name = (dev.get("name") or "").strip()
                 if not name or _is_pseudo(name) or name in seen:
                     continue
                 if dev.get(chan, 0) <= 0:
+                    continue
+                # On macOS, probing an iPhone Continuity mic (even under a custom
+                # device name) wakes the iPhone and triggers a connection chime.
+                # Only probe Mac built-in microphones when Mac-only mic is enforced.
+                if _mac_mic_only and not any(k in name.lower() for k in _mac_keys):
                     continue
                 if api_filter is not None:
                     api = apis[dev["hostapi"]].lower() if dev.get("hostapi", -1) < len(apis) else ""

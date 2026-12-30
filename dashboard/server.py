@@ -12,6 +12,7 @@ Install deps:  pip install fastapi "uvicorn[standard]" cryptography
 import asyncio
 import base64
 import hashlib
+import json
 import re
 import secrets
 import socket
@@ -478,11 +479,13 @@ def _ensure_network_access(*ports: int) -> None:
             if py in listed.stdout:
                 return  # already allowed
 
+            import shlex
             print("[Dashboard] One-time network setup — enter your password in the macOS dialog.")
+            shell_cmd = f"{shlex.quote(fw_ctl)} --add {shlex.quote(py)} && {shlex.quote(fw_ctl)} --unblockapp {shlex.quote(py)}"
             subprocess.run(
                 ["osascript", "-e",
-                 f'do shell script "{fw_ctl} --add {py} && {fw_ctl} --unblockapp {py}"'
-                 f' with administrator privileges'],
+                 "on run argv\ndo shell script (item 1 of argv) with administrator privileges\nend run",
+                 shell_cmd],
                 timeout=60,
             )
         except Exception:
@@ -574,6 +577,14 @@ def _local_ip() -> str:
         pass
 
     return "127.0.0.1"
+
+
+def _https_wanted() -> bool:
+    try:
+        cfg = json.loads((BASE_DIR / "config" / "api_keys.json").read_text(encoding="utf-8"))
+        return bool(cfg.get("dashboard_https"))
+    except Exception:
+        return False
 
 
 def _ensure_certs() -> bool:
@@ -726,6 +737,8 @@ class DashboardServer:
         self._token_keys: dict[str, str]  = {}   # auth_token → session_key
         self._aes_cache:  dict[str, bytes]= {}   # session_key → AES bytes
         self._clients: set[WebSocket]     = set()
+        self._sockets: dict[WebSocket, str] = {}   # every open socket -> its auth token
+        self._serving: "asyncio.Future | None" = None
         self._history: list[dict]         = []
         self._command_queue               = asyncio.Queue()
         self._wake_callback               = None
@@ -778,13 +791,7 @@ class DashboardServer:
             the network is one where that matters; the certificate is generated
             automatically and you will have to accept it once per device.
         """
-        try:
-            import json as _json
-            with open(BASE_DIR / "config" / "api_keys.json", "r",
-                      encoding="utf-8") as f:
-                if not _json.load(f).get("dashboard_https"):
-                    return False
-        except Exception:
+        if not _https_wanted():
             return False
         certs = BASE_DIR / "config" / "certs"
         return (certs / "jarvis.key").exists() and (certs / "jarvis.crt").exists()
@@ -865,6 +872,22 @@ class DashboardServer:
             return _valid(req.headers.get("authorization", "")
                           .removeprefix("Bearer ").strip())
 
+        @app.middleware("http")
+        async def _limit_body(req: Request, call_next):
+            """Refuse a body before it is read: FastAPI spools an upload to disk
+            before the handler can check the token."""
+            if req.method == "POST":
+                upload = req.url.path == "/api/upload"
+                if upload and not _auth(req):
+                    return JSONResponse({"error": "Unauthorized"}, status_code=401)
+                limit = (MAX_UPLOAD_MB + 1) * 1024 * 1024 if upload else 1024 * 1024
+                size = req.headers.get("content-length", "")
+                if not size.isdigit():      # chunked: no way to know the size in advance
+                    return JSONResponse({"error": "Length required"}, status_code=411)
+                if int(size) > limit:
+                    return JSONResponse({"error": "Too large"}, status_code=413)
+            return await call_next(req)
+
         def _who(req: Request) -> str:
             """The client address a throttle counts against."""
             return (getattr(getattr(req, "client", None), "host", "") or "unknown")
@@ -919,10 +942,14 @@ class DashboardServer:
                                 status_code=401)
 
         @app.get("/auto-login")
-        async def auto_login(key: str = ""):
+        async def auto_login(req: Request, key: str = ""):
             """QR code target — validates one-time key, creates session, redirects phone."""
             now = time.time()
+            who = _who(req)
+            if self._throttle.blocked_for(who) > 0:
+                return HTMLResponse("Too many attempts. Try again in a few minutes.", status_code=429)
             if not key or key not in self._pending_keys or self._pending_keys[key] <= now:
+                self._throttle.record_failure(who)
                 return HTMLResponse("""<!DOCTYPE html>
 <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width">
 <style>
@@ -934,6 +961,7 @@ class DashboardServer:
 <p>Press <strong style="color:#dde3ed">Remote Control</strong> in JARVIS to get a new QR code.</p>
 </div></body></html>""")
 
+            self._throttle.clear(who)
             del self._pending_keys[key]
             tok     = secrets.token_urlsafe(32)
             dev_tok = secrets.token_urlsafe(32)
@@ -1010,6 +1038,13 @@ class DashboardServer:
             self._token_keys = {k: v for k, v in self._token_keys.items() if k == mine}
             if keep is not None:
                 self._tokens[mine] = keep
+            # A socket is checked when it opens, so an open one has to be closed here.
+            for ws, tok in list(self._sockets.items()):
+                if tok != mine:
+                    try:
+                        await ws.close(code=4001)
+                    except Exception:
+                        pass
             return JSONResponse({"ok": True, "revoked": count, "sessions_ended": live})
 
         @app.post("/api/command")
@@ -1043,29 +1078,9 @@ class DashboardServer:
 
         @app.websocket("/ws/phone-audio")
         async def phone_audio_ws(websocket: WebSocket, token: str = ""):
-            tok = token.strip()
-            if not _valid(tok):
-                await websocket.close(code=4001)
-                return
-            await websocket.accept()
-            asyncio.create_task(self.broadcast(
-                {"type": "sys", "text": "Phone microphone live."}
-            ))
-            try:
-                while True:
-                    data = await websocket.receive_bytes()
-                    try:
-                        self._phone_audio_queue.put_nowait(
-                            {"data": data, "mime_type": "audio/pcm"}
-                        )
-                    except asyncio.QueueFull:
-                        pass  # drop frame rather than block
-            except WebSocketDisconnect:
-                pass
-            finally:
-                asyncio.create_task(self.broadcast(
-                    {"type": "sys", "text": "Phone microphone stopped."}
-                ))
+            # Disabled by owner preference (2026-12-29): microphone is Mac-only.
+            await websocket.close(code=4003)
+            return
 
         # ── File sharing ──────────────────────────────────────────────────────
 
@@ -1150,7 +1165,11 @@ class DashboardServer:
             if not _valid(tok):
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
             safe = re.sub(r'[/\\]', '', filename)
-            path = self._uploads_dir / safe
+            path = (self._uploads_dir / safe).resolve()
+            try:
+                path.relative_to(self._uploads_dir.resolve())
+            except ValueError:
+                return JSONResponse({"error": "Forbidden"}, status_code=403)
             if not path.exists() or not path.is_file():
                 return JSONResponse({"error": "Not found"}, status_code=404)
             return FileResponse(str(path), filename=safe)
@@ -1163,6 +1182,7 @@ class DashboardServer:
                 return
             await websocket.accept()
             self._clients.add(websocket)
+            self._sockets[websocket] = tok
             for entry in self._history[-50:]:
                 try:
                     await websocket.send_json(entry)
@@ -1171,6 +1191,9 @@ class DashboardServer:
             try:
                 while True:
                     data = await websocket.receive_json()
+                    if not _valid(tok):
+                        await websocket.close(code=4001)
+                        break
                     if data.get("type") == "command":
                         enc = data.get("enc", "")
                         t   = self._decrypt(tok, enc) if enc else (data.get("text") or "").strip()
@@ -1182,6 +1205,7 @@ class DashboardServer:
                 pass
             finally:
                 self._clients.discard(websocket)
+                self._sockets.pop(websocket, None)
 
         return app
 
@@ -1223,6 +1247,23 @@ class DashboardServer:
               f"(sends you to the secure page)")
         await uvicorn.Server(cfg).serve()
 
+    def start(self, loop) -> None:
+        """Open the port, the first time the user asks for the phone dashboard.
+
+        Not at startup: until then every network this computer joins could reach
+        it for nothing. Called from the Qt thread."""
+        if self._serving is not None and not self._serving.done():
+            return
+        self._bind_error = ""
+        # Before get_url(), which says https only once the certificate exists.
+        if _https_wanted():
+            _ensure_certs()
+        self._serving = asyncio.run_coroutine_threadsafe(self.serve(), loop)
+        try:
+            self._serving.result(timeout=0.6)   # returns at once only when the port is taken
+        except Exception:
+            pass
+
     async def serve(self) -> None:
         if not _DEPS_OK:
             print("[Dashboard] fastapi/uvicorn not installed — dashboard disabled.")
@@ -1234,17 +1275,6 @@ class DashboardServer:
         # firewall rules takes about a second.
         asyncio.get_running_loop().run_in_executor(
             None, report_network_access, PORT, SECURE_PORT)
-
-        # Only make a certificate if HTTPS was actually asked for. Generating
-        # one nobody uses just leaves a private key on disk.
-        try:
-            import json as _json
-            with open(BASE_DIR / "config" / "api_keys.json", "r",
-                      encoding="utf-8") as f:
-                if _json.load(f).get("dashboard_https"):
-                    _ensure_certs()
-        except Exception:
-            pass
 
         use_ssl  = self._ssl_enabled()
         ssl_key  = BASE_DIR / "config" / "certs" / "jarvis.key"
