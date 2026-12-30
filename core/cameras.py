@@ -313,6 +313,30 @@ def _numbered(count: int = 6) -> list[dict]:
     return out
 
 
+def _macos_cameras() -> list[dict] | None:
+    """Enumerate macOS cameras via system_profiler, excluding iPhone/iPad Continuity & Camo cameras."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import json, subprocess
+        raw = subprocess.check_output(
+            ["system_profiler", "SPCameraDataType", "-json"],
+            stderr=subprocess.DEVNULL, timeout=5,
+        ).decode("utf-8", errors="replace")
+        items = json.loads(raw).get("SPCameraDataType") or []
+        out = []
+        for i, c in enumerate(items):
+            name = str(c.get("_name") or f"Camera {i + 1}").strip()
+            model = str(c.get("spcamera_model-id") or "").lower()
+            low = name.lower()
+            if model.startswith(("iphone", "ipad")) or any(b in low for b in ("iphone", "ipad", "camo", "continuity")):
+                continue
+            out.append({"index": i, "name": name})
+        return out if out else None
+    except Exception:
+        return None
+
+
 def list_cameras() -> list[dict]:
     """[{"index", "name"}] - every camera, in OpenCV's numbering. Names are the
     system's own; two devices of one name get "(2)" after the second."""
@@ -321,6 +345,10 @@ def list_cameras() -> list[dict]:
             names = _directshow_names()
             cams = ([{"index": i, "name": n or f"Camera {i + 1}"} for i, n in enumerate(names)]
                     if names is not None else _numbered())
+        elif sys.platform == "darwin":
+            cams = _macos_cameras()
+            if cams is None:
+                cams = _numbered()
         else:
             cams = _v4l_cameras()
             if cams is None:

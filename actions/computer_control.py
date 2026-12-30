@@ -294,13 +294,12 @@ def _focus_window(title: str) -> str:
             return f"focus_window (Windows) failed: {e}"
 
     if os_name == "mac":
-        script = (
-            f'tell application "System Events" to '
-            f'set frontmost of (first process whose name contains "{title}") to true'
-        )
+        # The title is an argument, never part of the script: text in it could run code.
+        script = ('on run argv\ntell application "System Events" to set frontmost of '
+                  '(first process whose name contains (item 1 of argv)) to true\nend run')
         try:
             subprocess.run(
-                ["osascript", "-e", script],
+                ["osascript", "-e", script, title],
                 capture_output=True, timeout=5,
             )
             time.sleep(0.3)
@@ -565,9 +564,56 @@ def computer_control(
         # core/outcome.is_problem().
         print(f"[ComputerControl] {action}")
 
-    print(f"[ComputerControl] ▶ {action}  {params}")
+    print(f"[ComputerControl] ▶ {action}")
 
     try:
+        from core import confirm as _confirm, outcome as _outcome, secguard as _secguard
+
+        _sensitive_input = action in (
+            "type", "smart_type", "paste", "press", "hotkey",
+            "click", "left_click", "double_click", "right_click", "screen_click",
+            "drag", "clear_field",
+        )
+        if _sensitive_input:
+            _front = _secguard.frontmost_is_sensitive()
+            if _front:
+                def _run_input() -> str:
+                    if action == "type":
+                        return _type(params.get("text", ""))
+                    if action == "smart_type":
+                        return _smart_type(params.get("text", ""), clear_first=params.get("clear_first", True))
+                    if action == "paste":
+                        return _clipboard_paste(params.get("text", ""))
+                    if action == "press":
+                        return _press(params.get("key", "enter"))
+                    if action == "hotkey":
+                        raw = params.get("keys", "")
+                        keys = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else raw
+                        return _hotkey(*keys)
+                    if action in ("click", "left_click"):
+                        return _click(params.get("x"), params.get("y"), "left", 1)
+                    if action == "double_click":
+                        return _click(params.get("x"), params.get("y"), "left", 2)
+                    if action == "right_click":
+                        return _click(params.get("x"), params.get("y"), "right", 1)
+                    if action == "screen_click":
+                        desc = params.get("description", "")
+                        coords = _screen_find(desc)
+                        if coords:
+                            time.sleep(0.2)
+                            _click(x=coords[0], y=coords[1])
+                            return f"Clicked '{desc}' at {coords}"
+                        return f"Element not found on screen: '{desc}'"
+                    return "Done."
+
+                _summary = str(params.get("text") or params.get("key") or params.get("keys")
+                               or params.get("description") or action)[:120]
+                return _confirm.request(
+                    key=f"cc_sensitive:{_front}",
+                    title=f"Control sensitive app '{_front}' ({action})",
+                    detail=_summary,
+                    run=_run_input,
+                )
 
         if action == "type":
             return _type(params.get("text", ""))
@@ -611,7 +657,8 @@ def computer_control(
             )
 
         if action == "copy":
-            return _clipboard_get()
+            _secguard.note_untrusted_result()
+            return _outcome.untrusted("computer_control", _clipboard_get())
 
         if action == "paste":
             return _clipboard_paste(params.get("text", ""))

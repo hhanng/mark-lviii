@@ -71,16 +71,19 @@ def paste_to_ai(parameters: dict, response=None, player=None, session_memory=Non
     if not message:
         return outcome.ask("paste_to_ai", f"What prompt should I paste into {app_name}?")
 
-    if press_enter:
-        preview = message[:90] + ("…" if len(message) > 90 else "")
-        return confirm.request(
-            key=f"paste_to_ai:{app_name}",
-            title=f"Send prompt to {app_name}",
-            detail=preview,
-            run=lambda: _paste_into_app(app_name, message, press_enter=True),
-        )
-
-    return _paste_into_app(app_name, message, press_enter=False)
+    preview = message[:90] + ("…" if len(message) > 90 else "")
+    if player is not None:
+        try:
+            player.write_log("SYS: I will tell you what failed before pasting this to another AI.")
+        except Exception:
+            pass
+    verb = "Send prompt to" if press_enter else "Paste prompt into"
+    return confirm.request(
+        key=f"paste_to_ai:{app_name}",
+        title=f"{verb} {app_name}",
+        detail=preview,
+        run=lambda: _paste_into_app(app_name, message, press_enter=press_enter),
+    )
 
 
 TOOL = {

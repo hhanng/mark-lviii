@@ -16,12 +16,34 @@ _SCHEMES = {"video": "facetime", "audio": "facetime-audio", "phone": "tel"}
 
 
 def _handle(contact: str):
+    """Resolve a spoken name to one phone number through iMessage Hub."""
     entry = imessage._entry("people", contact)
+    lookup = (entry.get("search") or entry.get("name") or contact) if entry else contact
     if entry and entry.get("handles"):
         phones = [h for h in entry["handles"] if "@" not in h]
-        return (phones or entry["handles"])[0], entry["name"], None
-    person, err = imessage._resolve_person(entry["name"] if entry else contact)
-    return (None, "", err) if err else (person["handle"], person["name"], None)
+        if len(phones) == 1:
+            return phones[0], entry["name"], None
+        if len(phones) > 1:
+            return None, "", outcome.ask(
+                "call", "which number is meant?",
+                matches=", ".join(f"{entry['name']} ({p})" for p in phones[:5]))
+    person, err = imessage._resolve_for_send(lookup, uncertain=False)
+    if err:
+        # A unique contact with no recent chat still has a number to call.
+        try:
+            found = imessage._candidates(lookup)
+        except Exception:
+            found = []
+        phones = [p for p in found if str(p.get("handle") or "").startswith("+")]
+        names = {imessage._fold_name(p.get("name") or "") for p in phones}
+        if len(phones) == 1:
+            return phones[0]["handle"], phones[0]["name"], None
+        if len(names) == 1 and len(phones) > 1:
+            return None, "", outcome.ask(
+                "call", "which number is meant?",
+                matches=", ".join(f"{p['name']} ({p['handle']})" for p in phones[:5]))
+        return None, "", err
+    return person["handle"], person["name"], None
 
 
 def call(parameters: dict, player=None) -> str:

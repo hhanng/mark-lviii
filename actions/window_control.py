@@ -282,25 +282,24 @@ def _linux_do(action: str, wid: str, monitor: str = "") -> tuple[bool, str]:
 def _mac_do(action: str, app: str) -> tuple[bool, str]:
     if not app:
         return False, "on macOS, say which application"
-    name = app.replace('"', "")
     scripts = {
-        "minimize": f'tell application "System Events" to set value of attribute "AXMinimized" '
-                    f'of every window of process "{name}" to true',
-        "restore": f'tell application "System Events" to set value of attribute "AXMinimized" '
-                   f'of every window of process "{name}" to false',
-        "focus": f'tell application "{name}" to activate',
-        "maximize": f'tell application "Finder" to set b to bounds of window of desktop\n'
-                    f'tell application "{name}" to set bounds of front window to b',
-        "snap_left": f'tell application "Finder" to set b to bounds of window of desktop\n'
-                     f'tell application "{name}" to set bounds of front window to '
-                     f'{{item 1 of b, item 2 of b, (item 3 of b) div 2, item 4 of b}}',
-        "snap_right": f'tell application "Finder" to set b to bounds of window of desktop\n'
-                      f'tell application "{name}" to set bounds of front window to '
-                      f'{{(item 3 of b) div 2, item 2 of b, item 3 of b, item 4 of b}}',
+        "minimize": 'on run argv\ntell application "System Events" to set value of attribute "AXMinimized" '
+                    'of every window of process (item 1 of argv) to true\nend run',
+        "restore": 'on run argv\ntell application "System Events" to set value of attribute "AXMinimized" '
+                   'of every window of process (item 1 of argv) to false\nend run',
+        "focus": 'on run argv\ntell application (item 1 of argv) to activate\nend run',
+        "maximize": 'on run argv\ntell application "Finder" to set b to bounds of window of desktop\n'
+                    'tell application (item 1 of argv) to set bounds of front window to b\nend run',
+        "snap_left": 'on run argv\ntell application "Finder" to set b to bounds of window of desktop\n'
+                     'tell application (item 1 of argv) to set bounds of front window to '
+                     '{item 1 of b, item 2 of b, (item 3 of b) div 2, item 4 of b}\nend run',
+        "snap_right": 'on run argv\ntell application "Finder" to set b to bounds of window of desktop\n'
+                      'tell application (item 1 of argv) to set bounds of front window to '
+                      '{(item 3 of b) div 2, item 2 of b, item 3 of b, item 4 of b}\nend run',
     }
     if action not in scripts:
         return False, "moving a window to another monitor is not supported on macOS yet"
-    ok = subprocess.run(["osascript", "-e", scripts[action]], capture_output=True,
+    ok = subprocess.run(["osascript", "-e", scripts[action], app], capture_output=True,
                         timeout=10).returncode == 0
     return ok, {"minimize": "minimized", "restore": "restored", "focus": "brought to the front",
                 "maximize": "maximized", "snap_left": "on the left half",

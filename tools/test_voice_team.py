@@ -114,10 +114,21 @@ read_back(); confirm.voice_turn("đừng gửi", ""); time.sleep(0.1); assert ap
 imessage.imessage({"action": "send", "contact": "+12145550100", "text": "hi"})
 read_back(); confirm.voice_turn("ok gửi đi", ""); time.sleep(0.1); assert approved == [7]
 
+# "A GIF that says X" must say X, and only X: these are real Tenor descriptions.
+says = lambda alt: imessage._gif_says(alt, "It Worked!")
+assert says('a man in a brown hoodie says " it worked " in white letters') == 0
+assert says("a cartoon of an old man with glasses says it worked") == 0
+assert says("a man in a suit and bow tie says it worked brilliantly on the bottom") == 1
+for wrong in ('a man and the words " i don t think it worked " behind him',
+              'a sign that says " you don t deserve working headphones "', "a cartoon of people celebrating success"):
+    assert says(wrong) is None, wrong
+assert imessage._gif_says("two cartoon characters in front of a sign that says chúc mung", "Chúc mừng") == 0, "Tenor drops accents"
+
 # A yes counts at once, and the model calling the tool again neither asks nor sends twice.
 approved.clear()
 made = []
-imessage.search_and_download_gif = lambda q: made.append(q) or Path(f"/tmp/{q}-{len(made)}.gif")
+real_search = imessage.search_and_download_gif
+imessage.search_and_download_gif = lambda q, says="": made.append(q) or (Path(f"/tmp/{q}-{len(made)}.gif"), "a cat waves")
 gif = {"action": "send_gif", "contact": "+12145550100", "gif_query": "cat"}
 imessage.imessage(gif); confirm.voice_early("ok"); time.sleep(0.1)
 assert approved == [], "a yes before the question was spoken"
@@ -131,6 +142,16 @@ confirm.new_utterance()
 assert "NOT done yet" in imessage.imessage(gif), "asking for it again later asks again"
 read_back(); confirm.voice_early("đừng"); time.sleep(0.1)
 assert approved == [7] and not confirm.pending_title()
+
+# The question describes the GIF that was found, and no match means nothing to send.
+assert "a cat waves" in imessage.imessage({**gif, "gif_text": "it worked"})
+read_back(); confirm.voice_early("đừng"); time.sleep(0.1)
+def no_match(*_a):
+    raise LookupError("no GIF found that says 'it worked'")
+imessage.search_and_download_gif = no_match
+res = imessage.imessage({"action": "send_gif", "contact": "+12145550100", "gif_text": "it worked"})
+assert "status=failed" in res and "make_gif" in res and not confirm.pending_title()
+imessage.search_and_download_gif = real_search
 imessage._rpc = real_rpc
 
 # Someone with no chat is found in Apple Contacts. Nothing here may really dial.

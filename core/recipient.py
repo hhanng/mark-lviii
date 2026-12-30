@@ -64,7 +64,13 @@ def decide(spoken: str, candidates: list[dict], *, recent_handles: set[str] | No
             or c.get("used")]
     pool = used or verified
 
-    exact = [c for c in pool if str(c.get("name") or "").casefold() == spoken.casefold()]
+    def _fold(text: str) -> str:
+        import unicodedata
+        raw = unicodedata.normalize("NFD", str(text or "").casefold())
+        return "".join(ch for ch in raw if unicodedata.category(ch) != "Mn").replace("đ", "d")
+
+    spoken_fold = _fold(spoken)
+    exact = [c for c in pool if _fold(c.get("name") or "") == spoken_fold]
     if len(exact) == 1:
         chosen = exact[0]
     elif len(exact) > 1:
@@ -83,7 +89,7 @@ def decide(spoken: str, candidates: list[dict], *, recent_handles: set[str] | No
     if not verified_handle(str(chosen.get("handle") or "")):
         return None, f"{label(chosen)} has no verified phone or email"
     # Several handles for the same person and no recent chat to prefer.
-    same_name = [c for c in verified if str(c.get("name") or "").casefold() == spoken.casefold()]
+    same_name = [c for c in verified if _fold(c.get("name") or "") == spoken_fold]
     handles = {str(c.get("handle")) for c in same_name}
     if len(handles) > 1 and chosen.get("chat_id") is None and str(chosen.get("handle")) not in recent:
         return None, f"{spoken} has several numbers or emails. Which one? {listing(same_name)}"

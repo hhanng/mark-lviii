@@ -49,6 +49,8 @@ def _locked(fn):
 def _write_config(data: dict) -> None:
     ensure_config_dir()
     tmp = CONFIG_FILE.with_name(CONFIG_FILE.name + ".tmp")
+    tmp.touch(mode=0o600)
+    tmp.chmod(0o600)      # holds API keys; a leftover temp file may be wider
     tmp.write_text(json.dumps(data, indent=4), encoding="utf-8")
     try:
         os.chmod(tmp, 0o600)
@@ -248,6 +250,16 @@ def get_thinking_enabled() -> bool:
 
 def save_thinking_enabled(enabled: bool) -> None:
     _save_flag("thinking_enabled", enabled)
+
+
+def get_thinking_budget() -> int:
+    """Bounded thinking token budget for the Live model (default 1024)."""
+    raw = load_api_keys().get("thinking_budget", 1024)
+    try:
+        val = int(raw)
+        return val if val >= -1 else 1024
+    except (TypeError, ValueError):
+        return 1024
 
 
 def get_turn_tuning() -> dict:
