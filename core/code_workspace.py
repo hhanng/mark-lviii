@@ -27,6 +27,9 @@ def project_root(path: str) -> Path:
 
 
 def inside(root: Path, rel: str) -> Path:
+    # Compare real paths. On macOS the temp dir is reached through /var, which
+    # is a symlink to /private/var, so an unresolved root would look "outside".
+    root = Path(root).resolve()
     target = (root / rel).resolve() if not Path(rel).is_absolute() else Path(rel).resolve()
     if target != root and root not in target.parents:
         raise PermissionError("path is outside the project")

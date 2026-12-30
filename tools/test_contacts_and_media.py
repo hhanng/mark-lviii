@@ -42,6 +42,29 @@ def test_ambiguous_name_asks_with_full_numbers():
     assert "+15555550199" in why and "+15555550188" in why
 
 
+def test_call_prefers_phone_and_falls_back_to_email():
+    book = {
+        "Dr Test": ["(214) 555-0100", "dr@example.com"],
+        "Mail Test": ["m@example.com"],
+    }
+
+    def fake_rpc(action, params, timeout=30):
+        if action == "imsg_list_chats":
+            return {"chats": []}
+        if action == "contacts_search":
+            query = params.get("query")
+            return {"readable": True, "contacts": [
+                {"name": n, "handles": h} for n, h in book.items() if n == query]}
+        return {}
+
+    with mock.patch.object(imessage, "_rpc", side_effect=fake_rpc), \
+         mock.patch.object(imessage, "_book", return_value={"people": [], "groups": []}):
+        handle, name, err = call._handle("Dr Test")
+        assert err is None and handle == "+12145550100", (handle, err)
+        handle, name, err = call._handle("Mail Test")
+        assert err is None and handle == "m@example.com", (handle, err)
+
+
 def test_call_resolves_name_through_hub():
     def fake_rpc(action, params, timeout=30):
         if action == "contacts_search":

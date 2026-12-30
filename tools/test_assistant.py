@@ -171,7 +171,7 @@ def test_style_import_local():
 
 def test_skills_and_code_workspace():
     with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
+        root = Path(tmp)  # on macOS this path is often reached through the /var symlink
         skill_dir = root / "skills" / "demo"
         skill_dir.mkdir(parents=True)
         (skill_dir / "SKILL.md").write_text(
