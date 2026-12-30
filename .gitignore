@@ -20,7 +20,14 @@ config/whatsapp_web/
 
 # ── Personal data the assistant accumulates about you ─────────────────────────
 memory/long_term.json
+memory/long_term.md
 memory/*.db
+memory/notes.json
+memory/activity.jsonl
+memory/briefing_state.json
+memory/style_profile.json
+memory/style_corpus/
+memory/tasks/
 
 # ── Python build noise ────────────────────────────────────────────────────────
 __pycache__/

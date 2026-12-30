@@ -50,8 +50,10 @@ def _command(agent: str, task: str, session: str) -> tuple[list[str], str]:
     if agent == "claude":
         argv = ["claude", "-p", "--output-format", "json", "--permission-mode", "acceptEdits"]
         return argv + ([f"--resume={session}"] if session else []), task
-    argv = ["agy", "--output-format", "json", "--mode", "accept-edits"]
-    return argv + ([f"--conversation={session}"] if session else []) + [f"--print={task}"], ""
+    # Headless Antigravity CLI: `agy -p` / `--print`. Task stays on stdin so it
+    # cannot be read as a flag. `--mode accept-edits` matches Claude's acceptEdits.
+    argv = ["agy", "-p", "--output-format", "json", "--mode", "accept-edits"]
+    return argv + ([f"--conversation={session}"] if session else []), task
 
 
 def _parse(raw: str) -> dict:
@@ -67,6 +69,59 @@ def _parse(raw: str) -> dict:
             "error": bool(data.get("is_error"))}
 
 
+def _git_summary(folder: str) -> str:
+    try:
+        res = subprocess.run(["git", "-C", folder, "status", "--short"],
+                             capture_output=True, text=True, timeout=15)
+        diff = subprocess.run(["git", "-C", folder, "diff", "--stat"],
+                              capture_output=True, text=True, timeout=15)
+        text = ((res.stdout or "") + "\n" + (diff.stdout or "")).strip()
+        return ("Changed files:\n" + text[:1500]) if text else "No git changes detected."
+    except Exception:
+        return ""
+
+
+def _pick_agent(spoken: str) -> str | None:
+    if spoken:
+        return _NAMES.get(spoken)
+    if shutil.which("claude", path=_PATH):
+        return "claude"
+    if shutil.which("agy", path=_PATH):
+        return "antigravity"
+    return None
+
+
+def _rate_limit(text: str) -> str:
+    low = (text or "").lower()
+    if not any(k in low for k in ("rate limit", "rate-limit", "5-hour", "5 hour", "usage limit", "hit your limit")):
+        return ""
+    reset = ""
+    for line in (text or "").splitlines():
+        if "reset" in line.lower() or "try again" in line.lower():
+            reset = line.strip()[:180]
+            break
+    return reset or "Claude hit its rate limit. Try again after the limit resets."
+
+
+def _fallback(job: dict, why: str) -> str:
+    other = "antigravity" if shutil.which("agy", path=_PATH) else ""
+    if other:
+        try:
+            argv, stdin = _command(other, job["task"], "")
+            exe = shutil.which(argv[0], path=_PATH)
+            if exe:
+                res = subprocess.run([exe, *argv[1:]], input=stdin, cwd=job["folder"],
+                                     capture_output=True, text=True, timeout=TIMEOUT,
+                                     env={**os.environ, "PATH": _PATH})
+                out = _parse(res.stdout)
+                if res.returncode == 0 and out.get("text"):
+                    return f"{why} Fell back to Antigravity.\n{out['text']}"
+        except Exception as e:
+            why = f"{why} Antigravity fallback failed: {e}"
+    return (f"{why} Claude is rate-limited. Other paths: Antigravity if installed, "
+            "or ask Mochi to edit the repo with code_agent.")
+
+
 def _work(job: dict, player) -> None:
     try:
         argv, stdin = _command(job["agent"], job["task"], job["session"])
@@ -78,10 +133,19 @@ def _work(job: dict, player) -> None:
                              text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT,
                              env={**os.environ, "PATH": _PATH})
         (LOGS / f"{job['id']}.log").write_text(res.stdout + "\n--- stderr\n" + res.stderr, encoding="utf-8")
-        out = _parse(res.stdout)
-        job["session"] = out["session"] or job["session"]
-        job["result"] = out["text"] or res.stderr.strip()[-1500:]
-        job["status"] = "failed" if res.returncode or out["error"] else "done"
+        blob = (res.stdout or "") + "\n" + (res.stderr or "")
+        limited = _rate_limit(blob)
+        if limited and job["agent"] == "claude":
+            fallback = _fallback(job, limited)
+            job["result"] = fallback
+            job["status"] = "failed"
+        else:
+            out = _parse(res.stdout)
+            job["session"] = out["session"] or job["session"]
+            summary = out["text"] or res.stderr.strip()[-1500:]
+            changed = _git_summary(job["folder"])
+            job["result"] = (summary + ("\n\n" + changed if changed else "")).strip()
+            job["status"] = "failed" if res.returncode or out["error"] else "done"
     except Exception as e:
         job["status"], job["result"] = "failed", f"{type(e).__name__}: {e}"
     if player:
@@ -122,9 +186,9 @@ def ai_team(parameters: dict, player=None) -> str:
         return outcome.untrusted("ai-agent", "\n\n".join(rows)) if rows else "No agent jobs since Mochi started."
 
     spoken = str(p.get("agent") or "").strip().lower()
-    agent = _NAMES.get(spoken)
-    if spoken and not agent:
-        return outcome.failed("ai_team", f"{spoken} has no command line on this Mac; use claude or antigravity")
+    agent = _pick_agent(spoken) if action != "status" else _NAMES.get(spoken)
+    if spoken and not _NAMES.get(spoken):
+        return outcome.failed("ai_team", f"{spoken} has no command line here; use claude or antigravity")
     if not task:
         return outcome.failed("ai_team", "the task text is missing")
 
@@ -138,7 +202,9 @@ def ai_team(parameters: dict, player=None) -> str:
     if action != "start":
         return outcome.failed("ai_team", f"unknown action '{action}'")
     if not agent:
-        return outcome.ask("ai_team", "Claude or Antigravity?")
+        agent = _pick_agent("")
+    if not agent:
+        return outcome.ask("ai_team", "Claude Code or Antigravity? Neither CLI is installed.")
     name = str(p.get("project") or "").strip()
     if not _key(name):
         return outcome.ask("ai_team", "which project folder, or what should a new one be called?")
@@ -157,10 +223,14 @@ def ai_team(parameters: dict, player=None) -> str:
 
 TOOL = {
     "name": "ai_team",
+    "behavior": "NON_BLOCKING",
+    "scheduling": "WHEN_IDLE",
     "description": (
         "Your team of coding agents on this Mac: Claude Code and Antigravity (Gemini). Use it when the "
         "user wants something built, fixed or researched in a project, or says to give work to Claude or "
-        "Antigravity. When they ask which agent fits, recommend one with a reason first. start = a new "
+        "Antigravity. Runs headless: Claude Code (`claude -p`) or Antigravity CLI (`agy -p`). "
+        "If the user does not name one, Claude Code is used when installed. "
+        "When they ask which agent fits, recommend one with a reason first. start = a new "
         "job: write 'task' as a complete, self-contained English prompt with the goal, constraints and "
         "what done looks like. reply = continue the last finished job with the user's follow-up. status = "
         "how jobs are going. start and reply wait for the user's spoken yes: summarise the task aloud. "

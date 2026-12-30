@@ -198,9 +198,28 @@ _LADDERS = {
 # survivable — the connect loop drops the tuning and proactive-audio fields and
 # reconnects when the server rejects them.
 LIVE_MODELS = (
+    # The owner's Mac is confirmed working on this preview model.
     "models/gemini-3.1-flash-live-preview",
+    "models/gemini-4-live",
+    "models/gemini-live-1",
     "models/gemini-2.5-flash-native-audio-preview-12-2025",
 )
+
+
+def _configured_live_models() -> tuple[str, ...]:
+    """Config `live_model` wins. Free keys typically use gemini-4-live;
+    gemini-live-1 needs a paid key. Older names stay as fallbacks."""
+    try:
+        from memory.config_manager import load_api_keys
+        chosen = str(load_api_keys().get("live_model") or "").strip()
+    except Exception:
+        chosen = ""
+    if not chosen:
+        return LIVE_MODELS
+    if not chosen.startswith("models/"):
+        chosen = "models/" + chosen
+    rest = tuple(m for m in LIVE_MODELS if m != chosen)
+    return (chosen,) + rest
 
 # The Live model to use for one-shot calls. main.py owns the real one; this is
 # only the fallback for when this module is imported without it (tests).
@@ -339,10 +358,11 @@ def live_model() -> str:
     """The Live model to open the conversation with: the first rung that is not
     resting. If every one is resting the ladder is used from the top anyway —
     refusing to connect at all is never the better answer."""
-    for m in LIVE_MODELS:
+    models = _configured_live_models()
+    for m in models:
         if not _cooling(m):
             return m
-    return LIVE_MODELS[0]
+    return models[0]
 
 
 def note_live_failure(model: str, err: str) -> bool:

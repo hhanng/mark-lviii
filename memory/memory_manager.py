@@ -52,6 +52,7 @@ def _empty_memory() -> dict:
         "relationships": {},
         "wishes":        {},
         "notes":         {},
+        "instructions":  {},
     }
 
 def load_memory() -> dict:
@@ -125,6 +126,25 @@ def save_memory(memory: dict) -> None:
             json.dumps(memory, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
+    _write_markdown(memory)
+
+
+def _write_markdown(memory: dict) -> None:
+    """A plain markdown copy the owner can read and edit."""
+    path = MEMORY_PATH.with_name("long_term.md")
+    lines = ["# Mochi memory", "", "Edit this file or `long_term.json`. Mochi reads the JSON.", ""]
+    for cat, items in memory.items():
+        if not isinstance(items, dict) or not items:
+            continue
+        lines.append(f"## {cat}")
+        for key, entry in items.items():
+            val = entry.get("value") if isinstance(entry, dict) else entry
+            lines.append(f"- **{key}**: {val}")
+        lines.append("")
+    try:
+        path.write_text("\n".join(lines), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _truncate_value(val: str) -> str:
@@ -185,6 +205,7 @@ _CATEGORY_LABELS = {
     "relationships": "People in their life",
     "wishes":        "Wishes / plans",
     "notes":         "Notes",
+    "instructions":  "Standing instructions",
 }
 
 _IDENTITY_FIELDS = ["name", "age", "birthday", "city", "job",
@@ -402,7 +423,8 @@ def all_entries_for_ui() -> list[dict]:
     return rows
 
 def remember(key: str, value: str, category: str = "notes") -> str:
-    valid = {"identity", "preferences", "projects", "relationships", "wishes", "notes"}
+    valid = {"identity", "preferences", "projects", "relationships", "wishes", "notes",
+             "instructions"}
     if category not in valid:
         category = "notes"
     update_memory({category: {key: {"value": value}}})
@@ -418,6 +440,45 @@ def forget(key: str, category: str = "notes") -> str:
         save_memory(memory)
         return f"Forgotten: {category}/{key}"
     return f"Not found: {category}/{key}"
+
+
+def forget_query(query: str) -> str:
+    """Forget every stored fact whose key or value matches `query`."""
+    query = (query or "").strip()
+    if not query:
+        return "Nothing to forget: empty query."
+    memory = load_memory()
+    words = [w for w in re.split(r"[^\w]+", query.lower()) if len(w) > 1]
+    dropped = []
+    for cat, items in list(memory.items()):
+        if not isinstance(items, dict):
+            continue
+        for key, entry in list(items.items()):
+            val = _entry_value(entry)
+            hay = f"{cat} {key} {val}".lower()
+            if query.lower() in hay or (words and all(w in hay for w in words)):
+                del items[key]
+                dropped.append(f"{cat}/{key}")
+        memory[cat] = items
+    if not dropped:
+        # Exact key match across categories
+        for cat, items in list(memory.items()):
+            if isinstance(items, dict) and query in items:
+                del items[query]
+                dropped.append(f"{cat}/{query}")
+                memory[cat] = items
+    if dropped:
+        save_memory(memory)
+        return "Forgotten: " + ", ".join(dropped)
+    return f"Nothing stored matched '{query}'."
+
+
+def relevant_for(query: str, limit: int = 6) -> str:
+    """Facts that match this request, for injection beside the user's words."""
+    found = search_memory(query, limit=limit)
+    if found.startswith("Nothing stored") or found.startswith("I have not stored"):
+        return ""
+    return found
 
 
 forget_memory = forget

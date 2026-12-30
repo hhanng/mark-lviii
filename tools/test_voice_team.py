@@ -76,19 +76,22 @@ with tempfile.TemporaryDirectory() as tmp:
     T({"action": "start", "agent": "claude", "project": "salon bot", "task": "fix it"})
     assert not calls, "nothing starts before the yes"
     confirm.resolve(True); time.sleep(0.3)
-    assert calls[0][1]["cwd"] == str(root / "salon-bot") and "built" in T({"action": "status"})
+    claude_calls = [c for c in calls if c[0] and c[0][0] == "claude"]
+    assert claude_calls[0][1]["cwd"] == str(root / "salon-bot") and "built" in T({"action": "status"})
     T({"action": "reply", "task": "more"}); confirm.resolve(True); time.sleep(0.3)
-    assert "--resume=s1" in calls[1][0]
+    claude_calls = [c for c in calls if c[0] and c[0][0] == "claude"]
+    assert "--resume=s1" in claude_calls[1][0]
 
 rpc = []
 def fake(action, params, timeout=30):
     rpc.append(action)
-    return {"imsg_list_chats": {"chats": [{"chat_identifier": "+1555", "display_name": "Nam", "chat_id": 1},
-                                          {"chat_identifier": "+1666", "display_name": "Nam Anh", "chat_id": 2}]},
-            "draft_create": {"id": 7}}[action]
+    return {"imsg_list_chats": {"chats": [{"chat_identifier": "+15555550101", "display_name": "Nam", "chat_id": 1},
+                                          {"chat_identifier": "+15555550102", "display_name": "Nam Anh", "chat_id": 2}]},
+            "draft_create": {"id": 7}}.get(action, {})
 imessage._rpc = fake
+imessage._hub_tools = lambda: set()
 assert "status=ask" in imessage.imessage({"action": "send", "contact": "na", "text": "yo"})
-assert "+1555" in imessage.imessage({"action": "send", "contact": "nam", "text": "yo"})
+assert "+15555550101" in imessage.imessage({"action": "send", "contact": "nam", "text": "yo"})
 assert "draft_create" not in rpc, "no draft before the yes"
 confirm.resolve(True); time.sleep(0.1)
 assert rpc[-1] == "draft_create" and approved == [7]
@@ -140,14 +143,18 @@ book = {"Dr Test": ["(214) 555-0100", "dr@example.com"], "Two Test": ["214555010
 imessage._rpc = lambda action, params, **_k: (
     {"chats": []} if action == "imsg_list_chats" else
     {"readable": True, "contacts": [{"name": n, "handles": h} for n, h in book.items() if n == params["query"]]})
-call.call({"contact": "Dr Test", "kind": "phone"}); assert opened == ["tel://+12145550100"]
-call.call({"contact": "Mail Test"}); assert opened[1:] == ["facetime://m@example.com"]
-assert "status=ask" in call.call({"contact": "Two Test", "kind": "phone"})
-assert "country code" in call.call({"contact": "Odd Test", "kind": "phone"})
-assert "status=ask" in call.call({"contact": "Nobody", "kind": "phone"})
-assert "status=failed" in call.call({"contact": "Mail Test", "kind": "phone"})
-imessage._rpc = lambda action, *_a, **_k: {"chats": []} if action == "imsg_list_chats" else {"readable": False}
-assert "Full Disk Access" in call.call({"contact": "Dr Test"}) and len(opened) == 2
+import platform
+if platform.system() == "Darwin":
+    call.call({"contact": "Dr Test", "kind": "phone"}); assert opened == ["tel://+12145550100"]
+    call.call({"contact": "Mail Test"}); assert opened[1:] == ["facetime://m@example.com"]
+    assert "status=ask" in call.call({"contact": "Two Test", "kind": "phone"})
+    assert "country code" in call.call({"contact": "Odd Test", "kind": "phone"})
+    assert "status=ask" in call.call({"contact": "Nobody", "kind": "phone"})
+    assert "status=failed" in call.call({"contact": "Mail Test", "kind": "phone"})
+    imessage._rpc = lambda action, *_a, **_k: {"chats": []} if action == "imsg_list_chats" else {"readable": False}
+    assert "Full Disk Access" in call.call({"contact": "Dr Test"}) and len(opened) == 2
+else:
+    assert "macOS" in call.call({"contact": "Dr Test", "kind": "phone"})
 imessage._rpc = real_rpc
 
 print("all passed")

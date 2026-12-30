@@ -43,6 +43,8 @@ def ask_claude(parameters: dict, player=None) -> str:
 
 TOOL = {
     "name": "ask_claude",
+    "behavior": "NON_BLOCKING",
+    "scheduling": "WHEN_IDLE",
     "description": (
         "Ask Claude and get its answer back. Use for anything that needs careful thinking: "
         "explanations, study help, planning, advice, code questions, writing. Then tell the user "

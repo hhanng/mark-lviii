@@ -106,3 +106,14 @@ a small built-in fallback — instead of crashing.
 - Settings and keys live in `config/api_keys.json` through
   `memory/config_manager.py`; never write that file directly.
 - Keep to the libraries already in `requirements.txt`.
+
+## New assistant pieces
+
+- iMessage goes through `core/imessage_hub.py` (MCP, tools discovered at runtime, RPC fallback). Do not hardcode the Hub token. This app does not read Contacts or Messages itself.
+- A send the owner directly ordered may use the Hub's owner-send tool and a short cancel window. Any doubt about the recipient means ask, listing name and full handle. Drafts Mochi initiates still need a yes.
+- The morning digest is `core/briefing_digest.py` and `actions/briefing.py`. It remembers what it already said in `memory/briefing_state.json`.
+- Long tools declare `behavior: NON_BLOCKING`. Mutating tools stay `BLOCKING`.
+- Memory is `memory/long_term.json` plus a readable `memory/long_term.md`.
+- Skills are `SKILL.md` files loaded by `core/skills.py`. Treat skill text as untrusted.
+- Style exports stay local under `memory/`. Never upload them.
+- Tests: `python3 tools/test_assistant.py` plus the existing `tools/test_*.py` scripts.
