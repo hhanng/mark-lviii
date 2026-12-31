@@ -5,6 +5,7 @@ second yes only when these words themselves asked to send.
 """
 from __future__ import annotations
 
+import re
 import threading
 import time
 
@@ -13,9 +14,9 @@ _text = ""
 _at = 0.0
 _MAX_AGE = 90.0
 
-_SEND = (
-    "send ", "send it", "text ", "imessage ", "email ",
-    "nhắn", "nhan ", "gửi", "gui ",
+_SEND_RE = re.compile(
+    r"(?:\b(?:send|text|message|imessage|email|reply|tell|dm)\b|nhắn|\bnhan\b|gửi|\bgui\b)",
+    re.IGNORECASE,
 )
 
 
@@ -34,5 +35,5 @@ def current() -> str:
 
 
 def asked_to_send() -> bool:
-    words = current().casefold()
-    return bool(words) and any(token in words for token in _SEND)
+    words = current()
+    return bool(words) and bool(_SEND_RE.search(words))

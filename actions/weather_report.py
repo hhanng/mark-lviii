@@ -25,10 +25,12 @@ from memory.config_manager import get_assistant_name
 
 def _remembered_city() -> str:
     try:
+        import re
         from memory.memory_manager import load_memory
         city = (load_memory().get("identity") or {}).get("city") or {}
         value = city.get("value") if isinstance(city, dict) else city
-        return str(value or "").strip()        # nothing saved: "" (it was "None", a city it looked up)
+        cleaned = re.sub(r"\s*\([^)]*\)", "", str(value or ""))
+        return " ".join(cleaned.split()).strip(" ,;-")  # nothing saved: ""
     except Exception:
         return ""
 
@@ -90,7 +92,6 @@ def facts_for(city: str, when: str = "") -> str:
     lines.append("This report holds the weather and the sun's rise and set, nothing else. If the "
                  "user asked about anything else, it is not here: get it with web_search, and "
                  "never estimate it from these numbers.")
-    return "\n".join(lines)
     return "\n".join(lines)
 
 

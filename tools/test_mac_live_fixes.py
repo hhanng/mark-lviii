@@ -464,6 +464,60 @@ def test_resolve_for_send_prefers_single_phone_handle_in_people_json():
         imessage._PEOPLE = orig_people
 
 
+def test_weather_strips_timezone_parenthetical():
+    from core import weather_met
+
+    assert weather_met._clean_city("Dallas, Texas (America/Chicago timezone)") == "Dallas, Texas"
+    assert weather_met._clean_city("Ho Chi Minh City (ICT)") == "Ho Chi Minh City"
+
+
+def test_ai_team_antigravity_uses_attached_p_flag_and_flags_denied():
+    from actions import ai_team
+
+    argv, stdin = ai_team._command("antigravity", "fix weather", "conv-1")
+    assert argv[0] == "agy"
+    assert "--output-format" in argv and "json" in argv
+    assert "--conversation=conv-1" in argv
+    assert "-p=fix weather" in argv
+    assert stdin == ""
+    parsed = ai_team._parse(json.dumps({
+        "conversation_id": "c1",
+        "status": "SUCCESS",
+        "response": "",
+        "denied_actions": [{"action": "command", "display_name": "Bash"}],
+    }))
+    assert parsed["error"] is True
+    assert "Bash" in parsed["text"]
+
+
+def test_imessage_raw_handle_group_cancel_and_compact():
+    from actions import imessage
+    from core import confirm
+
+    with mock.patch.object(imessage, "_find", return_value=[{"handle": "+14697030528", "name": "tt", "chat_id": 11}]):
+        person, err = imessage._resolve_for_send("+14697030528")
+    assert err is None and person and person["chat_id"] == 11 and person["name"] == "tt"
+
+    with mock.patch.object(imessage, "_find", return_value=[]):
+        person2, err2 = imessage._resolve_for_send("+15555550199")
+    assert err2 is None and person2 and person2["chat_id"] is None
+
+    compact = imessage._compact_result({"body": "hi", "body_sha256": "abc", "empty": "", "nested": {"security_notice": "x", "id": 1}})
+    assert compact == {"body": "hi", "nested": {"id": 1}}
+
+    with mock.patch.object(confirm, "withdraw", side_effect=lambda k: k == "imessage"):
+        res = imessage.imessage({"action": "cancel"})
+    assert "cancelled=true" in res
+
+
+def test_web_search_expands_near_me():
+    from actions import web_search, weather_report
+
+    with mock.patch.object(weather_report, "_remembered_city", return_value="Dallas, Texas"):
+        assert web_search._expand_near_me("tailor shops near me") == "tailor shops in Dallas, Texas"
+        assert web_search._expand_near_me("tailor shops in Austin") == "tailor shops in Austin"
+
+
 if __name__ == "__main__":
     tests = [v for k, v in globals().items() if k.startswith("test_")]
     for fn in tests:

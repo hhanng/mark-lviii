@@ -272,12 +272,20 @@ def _find_group(group: dict):
         there = {_tail(str(p.get("handle") or "")) for p in c.get("participants") or []}
         if (c.get("is_group") and len(there) == len(group.get("members", []))
                 and all(there & set(k) for k in known)):
+            svc = str(c.get("service_name") or c.get("service") or "").casefold()
             hits.append({"handle": str(c.get("chat_identifier") or ""), "chat_id": c.get("chat_id"),
-                         "name": ", ".join(p.get("name") or p.get("handle") for p in c["participants"])})
+                         "name": ", ".join(p.get("name") or p.get("handle") for p in c["participants"]),
+                         "_imsg": 1 if "imessage" in svc else 0,
+                         "_last": str(c.get("last_message_at") or c.get("last_message_date") or ""),
+                         "_there": frozenset(there)})
+    if len(hits) > 1 and len({h["_there"] for h in hits}) == 1:
+        hits.sort(key=lambda h: (h["_imsg"], h["_last"]), reverse=True)
+        hits = [hits[0]]
     if len(hits) != 1:
         why = "which group chat is meant?" if hits else "I cannot find that group chat; what is it called?"
         return None, outcome.ask("imessage", why, matches="; ".join(h["name"] for h in hits[:5]))
-    return hits[0], None
+    chosen = {k: v for k, v in hits[0].items() if not k.startswith("_")}
+    return chosen, None
 
 
 def _known_person(entry: dict) -> dict | None:
@@ -539,7 +547,7 @@ def _resolve_for_send(contact: str, uncertain: bool = False):
         person, err = _find_group(group)
         if err:
             return None, err
-        if not person or not verified_handle(str(person.get("handle") or "")):
+        if not person or (person.get("chat_id") is None and not verified_handle(str(person.get("handle") or ""))):
             return None, outcome.ask("imessage", "which group chat, with its exact name?")
         return person, None
     try:
@@ -576,8 +584,24 @@ def _resolve_for_send(contact: str, uncertain: bool = False):
             return None, outcome.ask("imessage", why)
     if _is_handle(contact):
         number = _dial(contact)
-        chosen, why = decide(number, [{"name": number, "handle": number, "chat_id": 0, "used": True}],
-                             uncertain=uncertain)
+        tail = _tail(number)
+        known_name = ""
+        for p in _book().get("people", []):
+            if any(_tail(h) == tail for h in p.get("handles", [])):
+                known_name = str(p.get("name") or "")
+                break
+        chats = []
+        try:
+            chats = _find(tail)
+        except Exception:
+            chats = []
+        if len(chats) == 1:
+            cand = {**chats[0], "used": True}
+            if known_name and (not cand.get("name") or cand.get("name") == cand.get("handle")):
+                cand["name"] = known_name
+        else:
+            cand = {"name": known_name or number, "handle": number, "chat_id": None, "used": True}
+        chosen, why = decide(number, [cand], uncertain=uncertain)
         if chosen:
             return chosen, None
         return None, outcome.ask("imessage", why or f"which country code does {contact} have?")
@@ -704,7 +728,12 @@ def _send(contact: str, text: str = "", attachment_path: str = "", summary_label
         detail = text
     if prepared.get("translated"):
         detail = f"{text} (translated from: {prepared.get('original')})"
-    readback = f"Send to {person['name']} ({person['handle']}): {detail}"
+    recipient_label = (
+        f"{person['name']} ({person['handle']})"
+        if person["name"] and person["name"] != person["handle"]
+        else person["handle"]
+    )
+    readback = f"Send to {recipient_label}: {detail}"
     names = _hub_tools()
     send_tool = _owner_send_tool(names)
     if commanded and send_tool and not attachment_path:
@@ -745,14 +774,38 @@ def _send(contact: str, text: str = "", attachment_path: str = "", summary_label
 
     res = confirm.request(
         key="imessage_gif" if attachment_path else "imessage",
-        title=f"Send iMessage to {person['name']} ({person['handle']})",
-        detail=f"{person['name']} {person['handle']}: {detail}",
+        title=f"Send iMessage to {recipient_label}",
+        detail=f"{recipient_label}: {detail}",
         run=run,
         same=same,
     )
     if attachment_path and "[CONFIRMATION_PENDING]" in res:
         res += " Do NOT call imessage(action='send') afterward — this confirmation already sends the GIF."
     return res
+
+
+_NOISY_RESULT_KEYS = frozenset({
+    "body_sha256", "attachment_sha256", "attachment_mime", "attachment_bytes",
+    "security_notice", "source_message_rowid", "approval_method", "approved_at",
+    "sent_at", "updated_at",
+})
+
+
+def _compact_result(obj):
+    """Strip internal hashes/notices and empty fields so live voice context stays clean."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in _NOISY_RESULT_KEYS:
+                continue
+            cleaned = _compact_result(v)
+            if cleaned is None or cleaned == "" or cleaned == [] or cleaned == {}:
+                continue
+            out[k] = cleaned
+        return out
+    if isinstance(obj, list):
+        return [_compact_result(item) for item in obj]
+    return obj
 
 
 def _resolve_who(contact: str) -> tuple[dict | None, str | None]:
@@ -798,7 +851,12 @@ def imessage(parameters: dict, player=None) -> str:
                 return repeat
         if action == "cancel":
             from core import cancel_window
-            return cancel_window.hear("hủy") or outcome.failed("imessage", "nothing to cancel")
+            cancelled = cancel_window.hear("hủy")
+            if cancelled:
+                return cancelled
+            if confirm.withdraw("imessage") or confirm.withdraw("imessage_gif"):
+                return outcome.done("imessage", cancelled=True, note="Cancelled the pending message.")
+            return outcome.failed("imessage", "nothing to cancel")
         if (action == "send" and not attachment_path and len(text.split()) <= 10
                 and re.search(r"\bgif\b", text, re.IGNORECASE)):
             return outcome.failed("imessage", "that would send the words, not a GIF. Call send_gif, "
@@ -952,7 +1010,7 @@ def imessage(parameters: dict, player=None) -> str:
             return outcome.failed("imessage", f"unknown action '{action}'")
         from core import secguard
         secguard.note_untrusted_result()
-        return outcome.untrusted("imessage", json.dumps(res, ensure_ascii=False)[:8000])
+        return outcome.untrusted("imessage", json.dumps(_compact_result(res), ensure_ascii=False)[:8000])
     except Exception as e:
         return outcome.failed("imessage", f"{type(e).__name__}: {e}")
 
@@ -1005,8 +1063,6 @@ TOOL = {
             "gif_text": {"type": "STRING", "description": "for send_gif: the exact words that must be written in the GIF, only as the user said them (e.g. 'It Worked'). No style words such as 'animated text'. Leave out if the user named no words"},
             "caption": {"type": "STRING", "description": "for make_gif: short bold meme text overlaid on the animated GIF (e.g. 'NICE TRY!')"},
             "attachment_path": {"type": "STRING", "description": "for send: optional local file path to a photo, video, or GIF"},
-            "item_id": {"type": "INTEGER", "description": "for sync_staged (staged item ID) or drafts (draft ID to discard)"},
-            "destination": {"type": "STRING", "description": "for sync_staged: optional destination ('apple_calendar', 'apple_reminders', 'apple_notes')"},
         },
         "required": ["action"],
     },

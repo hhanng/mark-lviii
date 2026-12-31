@@ -108,12 +108,12 @@ def ai_task(parameters: dict, player=None) -> str:
 TOOL = {
     "name": "ai_task",
     "description": (
-        "Start a NEW task in Claude or Antigravity without touching any conversation already "
-        "running. Use this whenever the user asks Claude or Antigravity to do something. "
-        "target: claude_code for anything that changes code, files, a repo, a website or GitHub; "
-        "claude_chat for questions, ideas, writing or study help; antigravity only when the user "
-        "names it. project = the project or folder the request is about (needed unless "
-        "claude_chat). prompt = the full task, written clearly with the user's details."
+        "Open the desktop GUI window for Claude or Antigravity (prefills Claude or copies prompt to "
+        "clipboard for Antigravity; does NOT send automatically). ONLY use this when the user "
+        "explicitly asks to OPEN the Claude or Antigravity app window or wants claude_chat. "
+        "Whenever the user asks to send/give a coding or fix task to Claude or Antigravity, use "
+        "`ai_team` instead so it actually runs. Never invent a new_project unless the user "
+        "explicitly asks to create a new folder."
     ),
     "tier": "core",
     "parameters": {

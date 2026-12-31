@@ -50,10 +50,15 @@ def _command(agent: str, task: str, session: str) -> tuple[list[str], str]:
     if agent == "claude":
         argv = ["claude", "-p", "--output-format", "json", "--permission-mode", "acceptEdits"]
         return argv + ([f"--resume={session}"] if session else []), task
-    # Headless Antigravity CLI: `agy -p` / `--print`. Task stays on stdin so it
-    # cannot be read as a flag. `--mode accept-edits` matches Claude's acceptEdits.
-    argv = ["agy", "-p", "--output-format", "json", "--mode", "accept-edits"]
-    return argv + ([f"--conversation={session}"] if session else []), task
+    # Headless Antigravity CLI: `agy -p=<prompt>` (unlike claude, agy's -p takes
+    # the prompt as its flag value, so `--output-format` must not immediately
+    # follow a bare `-p`). Attaching with `-p=` keeps the prompt from ever being
+    # parsed as a separate flag.
+    argv = ["agy", "--output-format", "json", "--mode", "accept-edits"]
+    if session:
+        argv.append(f"--conversation={session}")
+    argv.append(f"-p={task}")
+    return argv, ""
 
 
 def _parse(raw: str) -> dict:
@@ -63,10 +68,16 @@ def _parse(raw: str) -> dict:
         return {"text": raw.strip(), "session": "", "error": False}
     if not isinstance(data, dict):
         return {"text": raw.strip(), "session": "", "error": False}
-    text = data.get("result") or data.get("response") or data.get("text") or raw
-    return {"text": str(text).strip(),
+    text = str(data.get("result") or data.get("response") or data.get("text") or "").strip()
+    denied = data.get("denied_actions") or []
+    is_err = bool(data.get("is_error"))
+    if not text and denied:
+        names = ", ".join(str(d.get("display_name") or d.get("action") or d) for d in denied if d)
+        text = f"Blocked by headless permission policy ({names})."
+        is_err = True
+    return {"text": text or raw.strip(),
             "session": str(data.get("session_id") or data.get("conversation_id") or ""),
-            "error": bool(data.get("is_error"))}
+            "error": is_err}
 
 
 def _git_summary(folder: str) -> str:

@@ -143,10 +143,19 @@ def _expires(headers: dict, default_s: float = 1800.0) -> float:
         return time.time() + default_s
 
 
+def _clean_city(city: str) -> str:
+    """Strip parenthetical annotations such as '(America/Chicago timezone)'."""
+    import re
+    cleaned = re.sub(r"\s*\([^)]*\)", "", str(city or ""))
+    return " ".join(cleaned.split()).strip(" ,;-")
+
+
 def place_of(city: str) -> dict:
     """{name, lat, lon} for a place name — from the cache, else one search."""
     import urllib.parse
-    key = " ".join(str(city or "").split()).casefold()
+    raw_city = " ".join(str(city or "").split())
+    clean_city = _clean_city(raw_city) or raw_city
+    key = clean_city.casefold()
     if not key:
         raise RuntimeError("no place was given")
     with _weather_lock:
@@ -154,18 +163,28 @@ def place_of(city: str) -> dict:
         hit = (cache.get("places") or {}).get(key)
         if hit:
             return hit
-        wait = _GEO_GAP - (time.monotonic() - _geo_last[0])
-        if wait > 0:
-            time.sleep(wait)
-        _geo_last[0] = time.monotonic()
-        status, _h, body = _weather_fetch(
-            geocoder_base() + "/search?" + urllib.parse.urlencode({"q": city.strip()[:120], "format": "jsonv2",
-                                                     "limit": 1}), {})
-        rows = json.loads(body.decode("utf-8") or "[]") if status == 200 else []
+        queries = [clean_city]
+        parts = [p.strip() for p in clean_city.split(",") if p.strip()]
+        if len(parts) > 2:
+            short = ", ".join(parts[:2])
+            if short.casefold() != key:
+                queries.append(short)
+        rows = []
+        for q in queries:
+            wait = _GEO_GAP - (time.monotonic() - _geo_last[0])
+            if wait > 0:
+                time.sleep(wait)
+            _geo_last[0] = time.monotonic()
+            status, _h, body = _weather_fetch(
+                geocoder_base() + "/search?" + urllib.parse.urlencode({"q": q[:120], "format": "jsonv2",
+                                                         "limit": 1}), {})
+            rows = json.loads(body.decode("utf-8") or "[]") if status == 200 else []
+            if rows:
+                break
         if not rows:
-            raise RuntimeError(f"no place called '{city}' was found")
+            raise RuntimeError(f"no place called '{clean_city}' was found")
         r = rows[0]
-        name = str(r.get("display_name") or r.get("name") or city).split(",")
+        name = str(r.get("display_name") or r.get("name") or clean_city).split(",")
         place = {"name": ", ".join(p.strip() for p in (name[0], name[-1]) if p.strip())
                  if len(name) > 1 else name[0].strip(),
                  "lat": round(float(r["lat"]), 4), "lon": round(float(r["lon"]), 4)}

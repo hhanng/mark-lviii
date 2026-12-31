@@ -405,6 +405,21 @@ def _compare(items: list[str], aspect: str) -> str:
 from core import outcome
 
 
+def _expand_near_me(query: str) -> str:
+    """Replace 'near me' / 'nearby' / 'gần đây' with the user's remembered city."""
+    import re
+    if not query or not re.search(r"\b(near me|nearby)\b|gần đây", query, re.IGNORECASE):
+        return query
+    try:
+        from actions.weather_report import _remembered_city
+        city = _remembered_city()
+    except Exception:
+        city = ""
+    if not city or city.casefold() in query.casefold():
+        return query
+    return re.sub(r"\b(near me|nearby)\b|gần đây", f"in {city}", query, flags=re.IGNORECASE).strip()
+
+
 def web_search(
     parameters:     dict,
     response=None,
@@ -412,7 +427,7 @@ def web_search(
     session_memory=None,
 ) -> str:
     params = parameters or {}
-    query  = params.get("query", "").strip()
+    query  = _expand_near_me(params.get("query", "").strip())
     mode   = params.get("mode",  "search").lower().strip()
     items  = params.get("items", [])
     aspect = params.get("aspect", "general").strip() or "general"
