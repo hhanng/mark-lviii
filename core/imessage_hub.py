@@ -102,6 +102,26 @@ def owner_command_token() -> str:
     return ""
 
 
+def approval_secret() -> str:
+    """Local approval secret for Hub /api/local/approve/{draft_id}. Never log or expose to the model."""
+    cfg = _cfg()
+    path = str(cfg.get("imessage_hub_approval_secret_file")
+               or os.environ.get("IMESSAGE_HUB_APPROVAL_SECRET_FILE")
+               or "").strip()
+    candidates = []
+    if path:
+        candidates.append(Path(path).expanduser())
+    candidates.append(Path.home() / ".imessage-hub" / "approval_secret")
+    for p in candidates:
+        try:
+            text = p.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        except OSError:
+            continue
+    return ""
+
+
 def _stdio_command() -> list[str]:
     raw = _cfg().get("imessage_hub_stdio") or os.environ.get("IMESSAGE_HUB_STDIO") or ""
     if isinstance(raw, list):

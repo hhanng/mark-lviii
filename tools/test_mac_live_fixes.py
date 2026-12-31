@@ -404,6 +404,66 @@ def test_clean_quit_accepts_close_without_prompt():
     app.processEvents()
 
 
+def test_approve_via_daemon_uses_local_approval_secret():
+    from actions import imessage
+
+    seen = {}
+
+    class _ApproveHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            seen["path"] = self.path
+            seen["secret"] = self.headers.get("X-Approval-Secret")
+            body = json.dumps({"sent": True, "status": "approved_sent"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), _ApproveHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        with mock.patch.object(imessage_hub, "base_url", return_value=f"http://127.0.0.1:{port}"), \
+             mock.patch.object(imessage_hub, "approval_secret", return_value="test-secret"):
+            res = imessage._approve_via_daemon(42)
+        assert res and res.get("sent") is True
+        assert seen == {"path": "/api/local/approve/42", "secret": "test-secret"}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_resolve_for_send_prefers_single_phone_handle_in_people_json():
+    from actions import imessage
+
+    orig_people = imessage._PEOPLE
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = Path(tmp) / "people.json"
+            pfile.write_text(json.dumps({
+                "people": [{
+                    "name": "Sister Test",
+                    "search": "Test",
+                    "aliases": ["tt", "sis"],
+                    "handles": ["+15555550113", "sis@example.com"],
+                }],
+                "groups": [],
+            }), encoding="utf-8")
+            imessage._PEOPLE = pfile
+            chat = {"handle": "+15555550113", "name": "tt", "chat_id": 7}
+            with mock.patch.object(imessage, "_find", return_value=[chat]):
+                person, err = imessage._resolve_for_send("TT")
+            assert err is None, err
+            assert person and person["handle"] == "+15555550113"
+    finally:
+        imessage._PEOPLE = orig_people
+
+
 if __name__ == "__main__":
     tests = [v for k, v in globals().items() if k.startswith("test_")]
     for fn in tests:

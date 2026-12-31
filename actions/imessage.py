@@ -39,12 +39,34 @@ def _approve_via_daemon(draft_id: int) -> dict | None:
     import re
     import urllib.error
     import urllib.request
-    from core.imessage_hub import base_url
+    from core.imessage_hub import approval_secret, base_url
 
     root = base_url()
     if not root.startswith("http://127.0.0.1") and not root.startswith("http://localhost"):
         return None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    secret = approval_secret()
+    if secret:
+        req = urllib.request.Request(
+            f"{root}/api/local/approve/{int(draft_id)}",
+            data=b"",
+            method="POST",
+            headers={"X-Approval-Secret": secret},
+        )
+        try:
+            with opener.open(req, timeout=75) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+            try:
+                data = json.loads(raw) if raw else {}
+            except ValueError:
+                data = {"message": raw[:300]}
+            return data if isinstance(data, dict) else {"result": data}
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                detail = exc.read().decode("utf-8", "replace")[:300]
+                return {"sent": False, "message": detail or str(exc)}
+        except Exception:
+            return None
     try:
         with opener.open(root + "/", timeout=2) as page:
             html = page.read().decode("utf-8", "replace")
@@ -538,16 +560,20 @@ def _resolve_for_send(contact: str, uncertain: bool = False):
     entry = _entry("people", contact)
     nickname_only = bool(entry) and contact.casefold() != str(entry.get("name") or "").casefold()
     lookup = (entry.get("search") or entry.get("name") or contact) if entry else contact
-    if entry and entry.get("handles") and len(entry.get("handles")) == 1 and not uncertain:
-        handle = _dial(entry["handles"][0])
-        # A saved nickname with one handle still needs a recent chat before auto-send.
-        chats = _find(_tail(handle))
-        person = chats[0] if len(chats) == 1 else {"handle": handle, "name": entry["name"], "chat_id": None}
-        chosen, why = decide(entry["name"], [person], recent_handles={handle} if person.get("chat_id") is not None else set(),
-                             uncertain=uncertain, nickname_only=False)
-        if chosen:
-            return chosen, None
-        return None, outcome.ask("imessage", why)
+    if entry and entry.get("handles") and not uncertain:
+        handles = [_dial(h) for h in entry["handles"] if str(h).strip()]
+        phone_handles = [h for h in handles if "@" not in h]
+        preferred = handles if len(handles) == 1 else (phone_handles if len(phone_handles) == 1 else [])
+        if len(preferred) == 1:
+            handle = preferred[0]
+            # A saved nickname with one clear phone/single handle still needs a recent chat before auto-send.
+            chats = _find(_tail(handle))
+            person = chats[0] if len(chats) == 1 else {"handle": handle, "name": entry["name"], "chat_id": None}
+            chosen, why = decide(person["name"], [person], recent_handles={handle} if person.get("chat_id") is not None else set(),
+                                 uncertain=uncertain, nickname_only=False)
+            if chosen:
+                return chosen, None
+            return None, outcome.ask("imessage", why)
     if _is_handle(contact):
         number = _dial(contact)
         chosen, why = decide(number, [{"name": number, "handle": number, "chat_id": 0, "used": True}],
