@@ -698,9 +698,11 @@ def _send(contact: str, text: str = "", attachment_path: str = "", summary_label
         params = {
             "recipient_handle": person["handle"],
             "recipient_name": person["name"],
-            "chat_id": person["chat_id"],
             "body": text,
         }
+        cid = person.get("chat_id")
+        if isinstance(cid, int) and cid > 0:
+            params["chat_id"] = cid
         if attachment_path:
             params["attachment_path"] = str(attachment_path)
         draft = _rpc("draft_create", params)

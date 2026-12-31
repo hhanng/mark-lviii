@@ -435,6 +435,9 @@ def _detect_default_browser() -> str:
 
 _SEARCH_ENGINES: dict[str, str] = {
     "google":     "https://www.google.com/search?q=",
+    "maps":       "https://www.google.com/maps/search/?api=1&query=",
+    "google_maps":"https://www.google.com/maps/search/?api=1&query=",
+    "apple_maps": "https://maps.apple.com/?q=",
     "bing":       "https://www.bing.com/search?q=",
     "duckduckgo": "https://duckduckgo.com/?q=",
     "yandex":     "https://yandex.com/search/?text=",

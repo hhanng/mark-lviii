@@ -51,7 +51,7 @@ Speech may garble names, so use the closest well-known name.
 - Video, YouTuber, channel, stream, trailer: video_player.
 - Song: spotify_play, unless he says YouTube.
 - Chords or "hop am": chords.
-- Place or directions: browser_control maps search.
+- Place, distance, directions, or map links: maps (opens Google Maps or Apple Maps and returns real shareable URLs; never invent maps.app.goo.gl shortlinks).
 - Website or anything else online: browser_control.
 - A program on this computer: open_app.
 - Mail, calendar, reminders, what matters today: briefing or daily_check.

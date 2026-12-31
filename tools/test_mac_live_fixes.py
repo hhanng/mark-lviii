@@ -518,6 +518,26 @@ def test_web_search_expands_near_me():
         assert web_search._expand_near_me("tailor shops in Austin") == "tailor shops in Austin"
 
 
+def test_maps_builds_real_google_and_apple_urls():
+    from actions import maps
+
+    u1 = maps.build_search_url("Northwest Community Park, Frisco")
+    assert u1.startswith("https://www.google.com/maps/search/?api=1&query=")
+    assert "Northwest+Community+Park" in u1
+
+    u2 = maps.build_directions_url("PGA Frisco", origin="Northwest Community Park, Frisco", travel_mode="walking")
+    assert u2.startswith("https://www.google.com/maps/dir/?api=1")
+    assert "travelmode=walking" in u2
+
+    u3 = maps.build_directions_url("PGA Frisco", origin="Northwest Community Park, Frisco", travel_mode="walking", provider="apple")
+    assert u3.startswith("https://maps.apple.com/?")
+    assert "dirflg=w" in u3
+
+    res = maps.maps_action({"action": "link", "places": ["Northwest Community Park, Frisco", "PGA Frisco"]})
+    assert "status=done" in res
+    assert "https://www.google.com/maps/search/?api=1&query=" in res
+
+
 if __name__ == "__main__":
     tests = [v for k, v in globals().items() if k.startswith("test_")]
     for fn in tests:
